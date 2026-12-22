@@ -1,0 +1,24 @@
+{
+  "configurations": [
+    {
+      "type": "swift",
+      "request": "launch",
+      "args": [],
+      "cwd": "${workspaceFolder:Bando}",
+      "name": "Debug Bando",
+      "target": "Bando",
+      "configuration": "debug",
+      "preLaunchTask": "swift: Build Debug Bando"
+    },
+    {
+      "type": "swift",
+      "request": "launch",
+      "args": [],
+      "cwd": "${workspaceFolder:Bando}",
+      "name": "Release Bando",
+      "target": "Bando",
+      "configuration": "release",
+      "preLaunchTask": "swift: Build Release Bando"
+    }
+  ]
+}
