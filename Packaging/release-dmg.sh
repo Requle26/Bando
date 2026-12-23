@@ -32,6 +32,13 @@ else
 fi
 codesign --verify --deep --strict "$app"
 
+if [[ "$mode" != notarized ]]; then
+    ditto "$app" .build/Bando.app
+    if [[ "$mode" == app ]]; then
+        exit 0
+    fi
+fi
+
 ln -s /Applications "$staging/Applications"
 hdiutil create -volname Bando -srcfolder "$staging" -format UDZO "$image"
 if [[ "$mode" == notarized ]]; then

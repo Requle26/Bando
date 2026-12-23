@@ -139,7 +139,7 @@ final class MenuBarAudioVisualizer: NSObject {
         layoutTimer = timer
         RunLoop.main.add(timer, forMode: .common)
         NotificationCenter.default.addObserver(
-            self, selector: #selector(activeSpaceChanged),
+            self, selector: #selector(displayChanged),
             name: NSApplication.didChangeScreenParametersNotification, object: nil
         )
         NSWorkspace.shared.notificationCenter.addObserver(
@@ -409,6 +409,15 @@ final class MenuBarAudioVisualizer: NSObject {
         updateStatusSpectrum()
     }
 
+    @objc private func displayChanged() {
+        desktopTransition = DesktopTransition()
+        fullscreenWindow = nil
+        stopMenuMonitor()
+        lyrics.needsDisplay = true
+        statusLyrics.needsDisplay = true
+        updatePosition()
+    }
+
     @objc private func activeSpaceChanged() {
         fullscreenWindow = nil
         // Both panels already join every Space. Reordering them here would briefly
@@ -523,6 +532,7 @@ final class MenuBarAudioVisualizer: NSObject {
         // Round once at the display boundary, keeping fractional progress in displayedSpace.
         let scale = menuScreen?.backingScaleFactor ?? 1
         var aligned = frame
+        aligned.origin.y = (frame.minY * scale).rounded() / scale
         aligned.origin.x = (frame.minX * scale).rounded() / scale
         if panel.frame != aligned { panel.setFrame(aligned, display: true) }
         // Query WindowServer on layout and Space changes, outside animation frames.
@@ -576,7 +586,7 @@ final class MenuBarAudioVisualizer: NSObject {
         let rightEdge = MenuBarSpace.lyricLimit(in: menuArea, iconStart: iconStart, detectedEnd: detectedEnd)
         let width = min(requested, floor(rightEdge - leftEdge))
         guard width >= Self.minimumLyricWidth else { return nil }
-        let height = Self.equalizerSize.height
+        let height = menuArea.height
         return CGRect(x: leftEdge, y: menuArea.midY - height / 2, width: width, height: height)
     }
 
@@ -794,7 +804,14 @@ final class MenuBarAudioVisualizer: NSObject {
     private func slidePlayback(visible: Bool, duration: TimeInterval) {
         let animate = duration > 0 && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         let key = "sublayerTransform.translation.y"
-        for container in [lyricContainer, equalizerContainer, statusLyricContainer, statusSpectrumContainer] {
+        // Moving the entire text layer through a masked container clips the first line.
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = animate ? duration : 0
+            for container in [lyricContainer, statusLyricContainer] {
+                container.animator().alphaValue = visible ? 1 : 0
+            }
+        }
+        for container in [equalizerContainer, statusSpectrumContainer] {
             guard let layer = container.layer else { continue }
             let target: CGFloat = visible ? 0 : (layer.isGeometryFlipped ? -1 : 1) * Self.playbackSlideDistance
             let current = layer.sublayerTransform.m42
@@ -912,6 +929,7 @@ private final class LyricsView: NSView {
     private struct LyricLayout {
         let line: CTLine
         let baselineOffset: CGFloat
+        let inkHalfHeight: CGFloat
         let leadingBearing: CGFloat
         let glyphs: [(run: CTRun, range: CFRange, trailingFraction: CGFloat)]
     }
@@ -995,10 +1013,6 @@ private final class LyricsView: NSView {
             }
             return
         }
-        let viewport = NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 6, yRadius: 6)
-        NSGraphicsContext.saveGraphicsState()
-        viewport.addClip()
-
         if let ending {
             let fraction = CGFloat(ending.progress)
             let eased = Self.smoothStep(fraction)
@@ -1027,7 +1041,6 @@ private final class LyricsView: NSView {
         } else {
             drawContent(lyric, verticalOffset: 0, foreground: foreground)
         }
-        NSGraphicsContext.restoreGraphicsState()
     }
 
     private func drawEmptyIndicator(color: NSColor, progress: Double?, verticalOffset: CGFloat = 0, pulse: Double? = nil) {
@@ -1072,16 +1085,24 @@ private final class LyricsView: NSView {
         guard frame.width > 0, let context = NSGraphicsContext.current?.cgContext,
               let layout = lyricLayout(for: lyric, width: frame.width) else { return }
         let bearing = alignVisibleEdge ? layout.leadingBearing : 0
-        let origin = CGPoint(x: frame.minX - bearing, y: frame.midY - layout.baselineOffset)
-        let clip = CGRect(x: frame.minX, y: bounds.minY, width: frame.width, height: bounds.height)
+        // Keep the entire line inside the viewport while it slides and fades.
+        let halfHeight = bounds.height / 2 - 2
+        guard halfHeight > 0 else { return }
+        let scale = min(1, halfHeight / max(1, layout.inkHalfHeight))
+        let travel = max(0, halfHeight - layout.inkHalfHeight * scale)
+        let offset = (frame.midY - bounds.midY) / lyricTravel
+        let origin = CGPoint(x: -bearing, y: -layout.baselineOffset)
         context.saveGState()
-        context.clip(to: clip)
+        context.clip(to: bounds)
+        context.translateBy(x: frame.minX, y: bounds.midY + travel * offset)
+        context.scaleBy(x: scale, y: scale)
         context.setFillColor(color.cgColor)
         context.textMatrix = .identity
         context.textPosition = origin
         if let reveal {
-            drawFollowingGlyphs(layout, at: origin, progress: reveal, in: context)
+            drawFollowingGlyphs(layout, at: origin, progress: reveal, travel: travel, in: context)
         } else {
+            context.setAlpha(max(0, 1 - abs(offset)))
             CTLineDraw(layout.line, context)
         }
         context.restoreGState()
@@ -1121,19 +1142,23 @@ private final class LyricsView: NSView {
         }
         let ink = CTLineGetBoundsWithOptions(line, .useGlyphPathBounds)
         let bearing = ink.isEmpty ? 0 : min(Self.lyricInset, max(0, ink.minX))
-        let layout = LyricLayout(line: line, baselineOffset: (ascent - descent) / 2,
-                                 leadingBearing: bearing, glyphs: glyphs)
+        let baselineOffset = ink.isEmpty ? (ascent - descent) / 2 : ink.midY
+        let inkHalfHeight = ink.isEmpty ? (ascent + descent) / 2 : ink.height / 2
+        let layout = LyricLayout(line: line, baselineOffset: baselineOffset,
+                                 inkHalfHeight: inkHalfHeight, leadingBearing: bearing, glyphs: glyphs)
         if lyricLayouts.count >= 3 { lyricLayouts.removeAll(keepingCapacity: true) }
         lyricLayouts[lyric] = layout
         return layout
     }
 
-    private func drawFollowingGlyphs(_ layout: LyricLayout, at origin: CGPoint, progress: CGFloat, in context: CGContext) {
+    private func drawFollowingGlyphs(_ layout: LyricLayout, at origin: CGPoint, progress: CGFloat,
+                                     travel: CGFloat, in context: CGContext) {
         // Let the incoming line follow a little farther behind without changing either endpoint.
         let followingProgress = progress - 0.32 * progress * (1 - progress)
         for glyph in layout.glyphs {
             let eased = Self.scrollProgress(followingProgress, trailingFraction: glyph.trailingFraction)
-            context.textPosition = CGPoint(x: origin.x, y: origin.y - lyricTravel * (1 - eased))
+            context.setAlpha(eased)
+            context.textPosition = CGPoint(x: origin.x, y: origin.y - travel * (1 - eased))
             CTRunDraw(glyph.run, context, glyph.range)
         }
     }
