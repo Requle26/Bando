@@ -2,15 +2,13 @@
 
 macOS 음악 앱에서 곡을 재생하면 MacBook 노치 왼쪽에는 시스템 오디오에 반응하는 파형이, 오른쪽에는 재생 위치에 맞춘 가사가 나타납니다. 재생을 멈추면 약 10초 뒤에 둘 다 사라집니다.
 
-## 시작하기
+## 다운로드 및 설치
 
-macOS 14.2 이상과 Xcode 또는 Xcode Command Line Tools가 필요합니다.
+macOS 14.2 이상이 필요합니다. Apple Silicon과 Intel Mac을 지원합니다.
 
-```sh
-git clone https://github.com/Requle26/Bando.git
-cd Bando
-make run
-```
+1. [GitHub Releases](https://github.com/Requle26/Bando/releases)에서 최신 릴리스의 **Assets**에 있는 `Bando-universal.dmg`를 다운로드합니다.
+2. DMG를 열고 **Bando**를 **Applications** 폴더로 드래그합니다.
+3. 응용 프로그램 폴더에서 Bando를 실행합니다. Apple 공증을 받지 않은 빌드이므로 첫 실행이 차단되면 **시스템 설정 → 개인정보 보호 및 보안 → 그래도 열기**에서 허용합니다.
 
 처음 실행하면 아래 권한을 요청할 수 있습니다. 메뉴 막대 오른쪽의 파형 아이콘에서 권한 설정을 열거나 Bando를 종료할 수 있습니다.
 
@@ -51,8 +49,31 @@ Bando는 오디오를 저장하지 않습니다. 화면 기록 권한을 허용�
 
 ## 개발
 
+소스 코드를 빌드하려면 Xcode 또는 Xcode Command Line Tools가 필요합니다.
+
+```sh
+git clone https://github.com/Requle26/Bando.git
+cd Bando
+make run
+```
+
 | 명령어 | 동작 |
 | --- | --- |
 | `make app` | 릴리스 빌드를 만들고 로컬 서명한 앱을 `.build/Bando.app`에 저장합니다. |
+| `make dmg` | 앱과 Applications 바로 가기를 포함한 `.build/Bando.dmg` 설치 파일을 만듭니다. |
 | `make run` | 앱을 빌드하고 실행합니다. 빌드 후에는 Finder에서도 열 수 있습니다. |
 | `make test` | 오디오 주파수 분석과 메뉴 막대 공간 계산 테스트를 실행합니다. |
+
+## GitHub 배포용 DMG
+
+`make universal-dmg`로 `.build/Bando-universal.dmg`를 만든 뒤 GitHub Releases에 첨부합니다.
+
+### Apple 공증을 받는 빌드
+
+배포하는 Mac에 Developer ID Application 인증서와 개인 키를 설치하고, Apple 공증 자격 증명을 `notarytool store-credentials`로 키체인에 등록합니다. `xcrun`에서 `notarytool`과 `stapler`를 사용할 수 있어야 합니다.
+
+```sh
+make release-dmg DEVELOPER_ID='Developer ID Application: 이름 (TEAMID)' NOTARY_PROFILE='Bando'
+```
+
+이 명령은 Apple Silicon과 Intel용 실행 파일을 합쳐 서명하고, DMG를 공증한 뒤 `.build/Bando-release.dmg`에 저장합니다. GitHub Releases에 이 파일을 첨부하면 사용자는 개발 도구 없이 응용 프로그램 폴더로 드래그해 설치할 수 있습니다. macOS 14.2 이상이 필요하며 첫 실행 시 앱 기능에 필요한 권한을 허용해야 합니다.
