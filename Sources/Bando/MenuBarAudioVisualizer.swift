@@ -35,6 +35,8 @@ final class MenuBarAudioVisualizer: NSObject {
     private let setAudioStatus: (String) -> Void
     private var capturePending = false
     private var captureRequested = false
+    private var captureRetries = 0
+    private var retryCaptureAt: CFTimeInterval?
     private var hasReceivedAudio = false
     private var layoutTimer: Timer?
     private var playbackLink: CADisplayLink?
@@ -177,7 +179,7 @@ final class MenuBarAudioVisualizer: NSObject {
     func stop() {
         layoutTimer?.invalidate()
         layoutTimer = nil
-        stopBarUpdates()
+        retryCaptureAt = nil
         playbackHideTimer?.invalidate()
         playbackHideTimer = nil
         stopScrollMonitoring()
@@ -199,6 +201,8 @@ final class MenuBarAudioVisualizer: NSObject {
 
     func reconnectAudio() {
         guard music.isPlaying, !capturePending else { return }
+        captureRetries = 0
+        retryCaptureAt = nil
         captureRequested = false
         updateAudioCapture()
     }
@@ -212,21 +216,31 @@ final class MenuBarAudioVisualizer: NSObject {
         setAudioStatus(shouldCapture ? "시스템 오디오 연결 중…" : "재생 대기 중")
         audioQueue.async { [weak self, audio] in
             audio.stop()
-            var title = "재생 대기 중"
+            var failure: String?
             if shouldCapture {
                 do {
                     try audio.start()
-                    title = "시스템 오디오 연결됨"
                 } catch {
-                    title = error.localizedDescription
+                    failure = error.localizedDescription
                 }
             }
-            let status = title
+            let failed = failure != nil
+            let status = failure ?? (shouldCapture ? "시스템 오디오 연결됨" : "재생 대기 중")
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.logger.notice("\(status, privacy: .public)")
                 self.capturePending = false
                 self.setAudioStatus(status)
+                if failed && self.music.isPlaying {
+                    // Retry transient device failures without looping on a denied permission.
+                    let delays: [Double] = [2, 5, 15]
+                    if self.captureRetries < delays.count {
+                        self.retryCaptureAt = CACurrentMediaTime() + delays[self.captureRetries]
+                        self.captureRetries += 1
+                    }
+                    return
+                }
+                self.captureRetries = 0
                 self.updateAudioCapture()
             }
         }
@@ -234,17 +248,22 @@ final class MenuBarAudioVisualizer: NSObject {
 
     @objc private func updatePosition() {
         music.refresh()
+        if let retryCaptureAt, music.isPlaying, CACurrentMediaTime() >= retryCaptureAt {
+            self.retryCaptureAt = nil
+            captureRequested = false
+            updateAudioCapture()
+        }
         guard showingPlayback else { return }
         if !desktopTransition.active || finishDesktopTransition() {
             updatePanelPositions()
         }
-        if music.isPlaying, !hiddenBySwipe { startBarUpdates() }
+        if !hiddenBySwipe { startBarUpdates() }
     }
 
     private func updatePanelPositions() {
         guard !desktopTransition.active else { return }
         let screen = NSScreen.screens.first { $0.auxiliaryTopRightArea != nil }
-        let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+        let windows = screen == nil ? [] : CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
             as? [[String: Any]] ?? []
         let fullscreen = screen.map { hasFullscreenWindow(on: $0, windows: windows) } ?? false
         lyrics.forceWhite = fullscreen
@@ -331,7 +350,7 @@ final class MenuBarAudioVisualizer: NSObject {
     }
 
     private func updateMenuMonitor() {
-        guard automaticPlacement, music.isPlaying, !hiddenBySwipe, isNotchNookRunning,
+        guard automaticPlacement, showingPlayback, !hiddenBySwipe, isNotchNookRunning,
               let screen = menuScreen, let left = screen.auxiliaryTopLeftArea,
               let right = screen.auxiliaryTopRightArea,
               let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
@@ -519,6 +538,10 @@ final class MenuBarAudioVisualizer: NSObject {
         place(lyricPanel, at: frame, checkSpace: checkSpace)
         if frame == nil {
             lyrics.finishLyricTransition()
+            if !music.isPlaying, let currentLyric {
+                setStatusLyricsVisible(true)
+                statusLyrics.update(.init(lyric: currentLyric), cue: currentCue)
+            }
         } else {
             setStatusLyricsVisible(false)
         }
@@ -651,17 +674,19 @@ final class MenuBarAudioVisualizer: NSObject {
                 sampleStart = now
             }
         }
-        let levels = audio.currentLevels()
-        if !capturePending, !hasReceivedAudio, levels.max() >= 0.02 {
-            hasReceivedAudio = true
-            logger.notice("System audio signal reached the visualizer")
-        }
-        guard music.isPlaying, !hiddenBySwipe else { return }
+        // Track the notch until the panels disappear, even when the lyric is paused.
+        guard showingPlayback, !hiddenBySwipe else { return }
         if desktopTransition.active {
             if finishDesktopTransition() { updatePanelPositions() }
         } else {
             checkNotchNookExpansion()
             adjustPlaybackSpace(elapsed: elapsed)
+        }
+        guard music.isPlaying else { return }
+        let levels = audio.currentLevels()
+        if !capturePending, !hasReceivedAudio, levels.max() >= 0.02 {
+            hasReceivedAudio = true
+            logger.notice("System audio signal reached the visualizer")
         }
         guard !expansion.expanded else { return }
         let waveformChanged = spectrum.update(levels, elapsed: elapsed)
@@ -766,10 +791,15 @@ final class MenuBarAudioVisualizer: NSObject {
             stopBarUpdates()
             return
         }
-        guard playbackScreen != screen || playbackLink == nil else { return }
+        let fps = Float(min(music.isPlaying ? 120 : 60, max(1, screen.maximumFramesPerSecond)))
+        if playbackScreen == screen, let playbackLink {
+            if playbackLink.preferredFrameRateRange.maximum != fps {
+                playbackLink.preferredFrameRateRange = CAFrameRateRange(minimum: min(60, fps), maximum: fps, preferred: fps)
+            }
+            return
+        }
         stopBarUpdates()
         let link = screen.displayLink(target: self, selector: #selector(updateBars(_:)))
-        let fps = Float(min(120, max(1, screen.maximumFramesPerSecond)))
         link.preferredFrameRateRange = CAFrameRateRange(minimum: min(60, fps), maximum: fps, preferred: fps)
         link.add(to: .main, forMode: .common)
         playbackScreen = screen
@@ -777,6 +807,8 @@ final class MenuBarAudioVisualizer: NSObject {
     }
 
     private func playbackChanged() {
+        retryCaptureAt = nil
+        captureRetries = 0
         updateAudioCapture()
         if music.isPlaying {
             playbackHideTimer?.invalidate()
@@ -789,8 +821,7 @@ final class MenuBarAudioVisualizer: NSObject {
                 startBarUpdates()
             }
         } else {
-            stopMenuMonitor()
-            stopBarUpdates()
+            if !hiddenBySwipe { startBarUpdates() }
             stopScrollMonitoring()
             spectrum.reset()
             updateStatusSpectrum(refresh: true)
@@ -849,6 +880,7 @@ final class MenuBarAudioVisualizer: NSObject {
 
     @objc private func hidePlayback() {
         showingPlayback = false
+        stopBarUpdates()
         desktopTransition = DesktopTransition()
         expansion = NotchNookExpansion()
         nextExpansionCheck = 0

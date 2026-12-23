@@ -65,7 +65,11 @@ struct SyncedLyrics {
             let text = remainder.trimmingCharacters(in: .whitespaces)
             lines.append(contentsOf: starts.map { Line(start: $0, text: text) })
         }
-        lines.sort { $0.start < $1.start }
+        // Binary search picks the last cue at a timestamp. Text wins over a blank separator.
+        lines.sort {
+            if $0.start == $1.start { return $0.text.isEmpty && !$1.text.isEmpty }
+            return $0.start < $1.start
+        }
         guard let firstLyricIndex = lines.firstIndex(where: { !$0.text.isEmpty }),
               let lastLyricIndex = lines.lastIndex(where: { !$0.text.isEmpty }) else { return nil }
         self.lines = lines

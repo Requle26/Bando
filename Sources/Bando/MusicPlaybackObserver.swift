@@ -24,7 +24,7 @@ final class MusicPlaybackObserver {
                 end tell
             on error number errorNumber
                 if errorNumber is -1743 then return "denied"
-                return "idle"
+                return "error"
             end try
         end timeout
         """
@@ -42,6 +42,10 @@ final class MusicPlaybackObserver {
 
     private var playerObserver: NSObjectProtocol?
     private var refreshPending = false
+    private var missedReading = false
+    private var permissionDenied = false
+    private var idleSince: CFTimeInterval?
+    private var receivesNotifications = false
 
     func startObservingPlayerChanges() {
         guard playerObserver == nil else { return }
@@ -49,9 +53,10 @@ final class MusicPlaybackObserver {
             forName: Notification.Name("com.apple.Music.playerInfo"), object: nil, queue: .main
         ) { [weak self] _ in
             guard let self, self.musicPID != nil else { return }
+            self.receivesNotifications = true
             if self.requestPending {
                 self.refreshPending = true
-            } else if self.nextRequest <= CACurrentMediaTime() + 1 {
+            } else if !self.permissionDenied {
                 // Skip the polling delay, but preserve the longer permission-denied backoff.
                 self.nextRequest = 0
                 self.refresh()
@@ -65,6 +70,10 @@ final class MusicPlaybackObserver {
             .first?.processIdentifier
         if runningPID != musicPID {
             musicPID = runningPID
+            missedReading = false
+            permissionDenied = false
+            receivesNotifications = false
+            idleSince = nil
             let wasPlaying = isPlaying
             snapshot = nil
             nextRequest = 0
@@ -81,8 +90,22 @@ final class MusicPlaybackObserver {
                 let refreshAgain = self.refreshPending
                 self.refreshPending = false
                 guard self.musicPID == runningPID else { return }
-                self.nextRequest = timestamp + (result == "denied" ? 15 : 1)
                 let snapshot = Snapshot(reply: result, timestamp: timestamp)
+                self.permissionDenied = result == "denied"
+                // Keep a good position through one failed query. Explicit pauses take effect immediately.
+                if snapshot == nil, result != "idle", !self.permissionDenied, self.isPlaying, !self.missedReading {
+                    self.missedReading = true
+                    self.nextRequest = 0
+                    return
+                }
+                self.missedReading = false
+                if result == "idle" {
+                    if self.idleSince == nil { self.idleSince = timestamp }
+                } else {
+                    self.idleSince = nil
+                }
+                let longIdle = self.receivesNotifications && timestamp - (self.idleSince ?? timestamp) >= 10
+                self.nextRequest = timestamp + (self.permissionDenied ? 15 : (longIdle ? 2 : 1))
                 let wasPlaying = self.isPlaying
                 self.snapshot = snapshot
                 if let snapshot {
