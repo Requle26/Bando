@@ -74,13 +74,14 @@ struct LyricAnchor {
             pending = nil
             return
         }
-        // Suppress tiny fluctuations in the estimated cover shell.
-        if next == destination || (space.hasCover && abs(next - destination) <= 2) {
+        // A scaled hover can move the cover by just one or two points.
+        let smallCoverShift = space.hasCover && abs(next - destination) <= 2
+        if next == destination {
             pending = nil
         } else {
             if pending?.point != next { pending = (next, now) }
-            // Ignore brief gaps as a cover detaches. Never wait to move outward.
-            if next > destination || now - (pending?.since ?? now) >= 0.065 {
+            // Filter transient cover jitter, but accept a sustained small displacement.
+            if (next > destination && !smallCoverShift) || now - (pending?.since ?? now) >= 0.065 {
                 origin = position
                 destination = next
                 started = now
@@ -138,8 +139,8 @@ struct MenuBarSpace: Equatable {
         let step = 16
         var outside = min(width, notchGap + 6 * step)
         while outside < width && hit(outside) { outside = min(width, outside + step) }
-        while outside > notchGap {
-            var inside = max(notchGap, outside - step)
+        while outside > foldedGap {
+            var inside = max(foldedGap, outside - step)
             if hit(inside) {
                 while outside - inside > 1 {
                     let middle = (inside + outside) / 2
@@ -149,7 +150,7 @@ struct MenuBarSpace: Equatable {
             }
             outside = inside
         }
-        return (hit(foldedGap) ? notchGap : foldedGap)..<width
+        return foldedGap..<width
     }
 
     func isClose(to other: Self) -> Bool {
@@ -184,7 +185,8 @@ struct MenuBarSpace: Equatable {
     // menu bar its black shell blends in, leaving just the smaller artwork visible.
     private static func panelStartAfterCover(pixels: UnsafePointer<UInt8>, width: Int, height: Int,
                                              stride: Int, rightWidth: Int) -> Int? {
-        let start = notchGap
+        // The detached tile moves closer to the camera on shorter menu bars.
+        let start = min(notchGap, max(foldedGap, height))
         let limit = min(rightWidth, start + 3 * height)
         guard height >= 16, limit - start >= height else { return nil }
         let origin = width - rightWidth
@@ -304,9 +306,14 @@ struct MenuBarSpace: Equatable {
         // beside the camera. A solid black menu bar gives no reliable edge.
         func innerLimit(origin: Int, direction: Int, count: Int) -> Int {
             guard count >= foldedGap, height > 0 else { return notchGap }
-            for distance in 3..<foldedGap {
+            func isBlack(_ distance: Int) -> Bool {
                 let i = (height / 2) * stride + (origin + direction * distance) * 4
-                if max(pixels[i], pixels[i + 1], pixels[i + 2]) <= 3 { return notchGap }
+                return max(pixels[i], pixels[i + 1], pixels[i + 2]) <= 3
+            }
+            if (3..<foldedGap).contains(where: isBlack) {
+                // Start at the visible edge even when the wing ends inside 48pt.
+                // Keep the conservative fallback if it blends into a black menu bar.
+                return (foldedGap..<min(count, notchGap)).first { !isBlack($0) } ?? notchGap
             }
             return direction == 1 ? foldedGap : 3
         }
@@ -435,7 +442,10 @@ private final class StripOutput: NSObject, SCStreamOutput {
         let space = MenuBarSpace.measure(pixels: base.assumingMemoryBound(to: UInt8.self),
                                          width: width, height: height, stride: stride,
                                          leftWidth: region.leftWidth, rightWidth: region.rightWidth)
-        guard lastDelivered?.isClose(to: space) != true else { return }
+        // A slow hover can advance only one point per frame on both sides.
+        if let lastDelivered, lastDelivered.left.lowerBound == space.left.lowerBound,
+           lastDelivered.right.lowerBound == space.right.lowerBound,
+           lastDelivered.isClose(to: space) { return }
         lastDelivered = space
         DispatchQueue.main.async { [deliver] in deliver(stream, space) }
     }

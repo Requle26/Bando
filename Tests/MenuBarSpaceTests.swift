@@ -24,6 +24,49 @@ struct MenuBarSpaceTests {
                                         leftWidth: left, rightWidth: right)
         }
 
+        // Simulate the five display modes, including a detached cover inside 48pt.
+        for screenWidth in [1024, 1147, 1352, 1512, 1800] {
+            let scale = Double(screenWidth) / 1800
+            func scaled(_ value: Int) -> Int { Int((Double(value) * scale).rounded()) }
+            let h = scaled(38)
+            let side = scaled(395)
+            let rowBytes = screenWidth * 4
+            func sample(shift: Int, withCover: Bool) -> MenuBarSpace {
+                var pixels = [UInt8](repeating: 180, count: rowBytes * h)
+                let edge = scaled(40) + shift
+                let tile = (scaled(56) + shift)..<(scaled(56) + shift + h)
+                for y in 0..<h {
+                    for x in 0..<side {
+                        if x < edge {
+                            let i = y * rowBytes + (side - 1 - x) * 4
+                            for c in 0..<3 { pixels[i + c] = 0 }
+                        }
+                        if x < edge || (withCover && tile.contains(x)) {
+                            let i = y * rowBytes + (screenWidth - side + x) * 4
+                            for c in 0..<3 { pixels[i + c] = 0 }
+                        }
+                    }
+                }
+                return MenuBarSpace.measure(pixels: pixels, width: screenWidth, height: h,
+                                            stride: rowBytes, leftWidth: side, rightWidth: side)
+            }
+            for withCover in [false, true] {
+                let rest = sample(shift: 0, withCover: withCover)
+                let hover = sample(shift: scaled(3), withCover: withCover)
+                precondition(rest.hasCover == withCover && hover.hasCover == withCover)
+                precondition(hover.left.lowerBound - rest.left.lowerBound == scaled(3))
+                precondition(hover.right.lowerBound - rest.right.lowerBound == scaled(3))
+                var anchor = LyricAnchor()
+                anchor.update(rest, at: 0, animated: false)
+                for (index, target) in [hover, rest].enumerated() {
+                    for tick in 0...30 {
+                        anchor.update(target, at: Double(index) + Double(tick) / 60, animated: true)
+                    }
+                    precondition(anchor.position == CGFloat(target.right.lowerBound))
+                }
+            }
+        }
+
         // Match the 38pt menu bar with a sharing pill before the Bando button.
         let area = CGRect(x: 1010, y: 1131, width: 790, height: 38)
         func limit(_ icon: CGFloat?, _ detected: CGFloat?) -> CGFloat {
@@ -75,7 +118,7 @@ struct MenuBarSpaceTests {
         let tight = measure([], leftEdge: 0, rightEdge: 0, menu: 25)
         precondition(tight.spectrumSize(regularWidth: 68, compactWidth: 18) == nil)
         let plain = MenuBarSpace.interactiveRange(width: right) { $0 < 41 }
-        precondition(plain == 48..<right)
+        precondition(plain == 41..<right)
         let separated = MenuBarSpace.interactiveRange(width: right) { $0 < 41 || cover.contains($0) }
         precondition(separated == 94..<right)
         precondition(MenuBarSpace.interactiveRange(width: right) { $0 < 180 } == 180..<right)
@@ -87,9 +130,16 @@ struct MenuBarSpaceTests {
         let icons = [314..<329, 351..<364, 382..<395]
         for shade in [220, 10] {
             precondition(measure([cover] + icons, background: shade).right == 97..<314)
-            precondition(measure(icons, background: shade).right == 48..<314)
+            precondition(measure(icons, background: shade).right == 43..<314)
             precondition(measure([cover], background: shade).right == 97..<395)
-            precondition(measure([], background: shade).right == 48..<395)
+            precondition(measure([], background: shade).right == 43..<395)
+            // Hover expands both wings by 3pt, then restores their resting edges.
+            for edge in [40, 41, 42, 43, 42, 41, 40, 46, 47, 48, 49] {
+                let space = measure(icons, background: shade, leftEdge: edge, rightEdge: edge)
+                precondition(space.left.lowerBound == edge + 3)
+                precondition(space.right.lowerBound == edge + 3)
+                precondition(MenuBarSpace.interactiveRange(width: right) { $0 < edge }.lowerBound == edge)
+            }
             for edge in [52, 88, 152, 211] {
                 let space = measure(icons, background: shade, leftEdge: edge, rightEdge: edge + 6, menu: 306)
                 precondition(space.left == (edge + 3)..<306)
@@ -99,7 +149,7 @@ struct MenuBarSpaceTests {
         for x in [220, 260, 284] {
             let pill = x..<(x + 46)
             precondition(measure([cover, pill]).right == 97..<x)
-            precondition(measure([pill]).right == 48..<x)
+            precondition(measure([pill]).right == 43..<x)
         }
         let crowded = (48..<395).map { $0..<$0 + 1 }.filter { $0.lowerBound.isMultiple(of: 12) }
         precondition(measure(crowded).right.count < 44)
@@ -113,7 +163,7 @@ struct MenuBarSpaceTests {
         precondition(folding.position == 13)
         folding.update(closed, at: 0.4, animated: true)
         folding.update(closed, at: 0.66, animated: true)
-        precondition(folding.position == 48)
+        precondition(folding.position == 43)
         let open = measure([], leftEdge: 138, rightEdge: 160)
         var displayed = open.moving(from: closed, minimumLeft: 80, minimumRight: 44)
         precondition(displayed.left.lowerBound >= open.left.lowerBound - 5)
@@ -177,11 +227,11 @@ struct MenuBarSpaceTests {
         anchor.update(closed, at: 0.46, animated: true)
         precondition(anchor.destination == 97)
         anchor.update(closed, at: 0.47, animated: true)
-        precondition(anchor.destination == 48)
+        precondition(anchor.destination == 43)
         anchor.update(closed, at: 0.54, animated: true)
         precondition(anchor.position > 48 && anchor.position < 97)
         anchor.update(closed, at: 0.63, animated: true)
-        precondition(anchor.position == 48 && !anchor.isMoving)
+        precondition(anchor.position == 43 && !anchor.isMoving)
         anchor.update(open, at: 1, animated: false)
         precondition(anchor.position == CGFloat(open.right.lowerBound))
         // Cross former preset thresholds without jumping to a wider slot.
