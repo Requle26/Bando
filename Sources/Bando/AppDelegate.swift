@@ -21,6 +21,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         placement.tag = 101
         menu.addItem(placement)
         menu.addItem(placementStatus)
+        let reconnect = NSMenuItem(title: "화면 감지 다시 연결", action: #selector(reconnectPlacement), keyEquivalent: "")
+        reconnect.target = self
+        reconnect.tag = 102
+        menu.addItem(reconnect)
         addItem("앨범 커버 감지용 화면 기록 권한 설정…", action: #selector(openScreenSettings), to: menu)
         addItem("시스템 오디오 권한 설정…", action: #selector(openAudioSettings), to: menu)
         menu.addItem(.separator())
@@ -28,6 +32,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         quit.target = NSApp
         menu.addItem(quit)
         item.menu = menu
+        let info = Bundle.main.infoDictionary
+        if let version = info?["CFBundleShortVersionString"] as? String,
+           let build = info?["CFBundleVersion"] as? String {
+            menu.insertItem(NSMenuItem(title: "Bando \(version) (빌드 \(build))", action: nil, keyEquivalent: ""), at: 0)
+        }
         statusItem = item
 
         let visualizer = MenuBarAudioVisualizer(statusItem: item) { title in
@@ -51,6 +60,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) {
         guard let visualizer else { return }
         menu.item(withTag: 101)?.state = visualizer.automaticPlacement ? .on : .off
+        menu.item(withTag: 102)?.title = visualizer.placementPaused ? "화면 감지 재개" : "화면 감지 다시 연결"
+        menu.item(withTag: 102)?.isHidden = !visualizer.automaticPlacement
         placementStatus.isHidden = !visualizer.automaticPlacement
         placementStatus.title = visualizer.placementStatusText
     }
@@ -64,6 +75,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let visualizer else { return }
         visualizer.automaticPlacement.toggle()
         item.state = visualizer.automaticPlacement ? .on : .off
+    }
+
+    @objc private func reconnectPlacement() {
+        visualizer?.reconnectPlacement()
     }
 
     @objc private func reconnectAudio() {

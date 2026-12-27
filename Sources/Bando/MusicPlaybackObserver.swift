@@ -3,6 +3,7 @@ import QuartzCore
 
 final class MusicPlaybackObserver {
     var onPlaybackChange: (() -> Void)?
+    var onTimelineReset: (() -> Void)?
     var onTrackChange: (() -> Void)?
 
     private static let musicBundleID = "com.apple.Music"
@@ -42,6 +43,10 @@ final class MusicPlaybackObserver {
 
     private var playerObserver: NSObjectProtocol?
     private var refreshPending = false
+    private var trackNoticeTime: CFTimeInterval?
+    private var awaitingTrack: Bool { trackNoticeTime != nil }
+    private var nextPositionCheck: CFTimeInterval = 0
+    private var positionPending = false
     private var missedReading = false
     private var permissionDenied = false
     private var idleSince: CFTimeInterval?
@@ -51,9 +56,15 @@ final class MusicPlaybackObserver {
         guard playerObserver == nil else { return }
         playerObserver = DistributedNotificationCenter.default().addObserver(
             forName: Notification.Name("com.apple.Music.playerInfo"), object: nil, queue: .main
-        ) { [weak self] _ in
+        ) { [weak self] notification in
             guard let self, self.musicPID != nil else { return }
             self.receivesNotifications = true
+            // Clear the old line before the asynchronous metadata query returns.
+            if let previous = self.lyricsTrack,
+               Self.announcesNewTrack(notification.userInfo, previous: previous) {
+                self.trackNoticeTime = CACurrentMediaTime()
+                self.onTimelineReset?()
+            }
             if self.requestPending {
                 self.refreshPending = true
             } else if !self.permissionDenied {
@@ -70,6 +81,7 @@ final class MusicPlaybackObserver {
             .first?.processIdentifier
         if runningPID != musicPID {
             musicPID = runningPID
+            trackNoticeTime = nil
             missedReading = false
             permissionDenied = false
             receivesNotifications = false
@@ -82,7 +94,8 @@ final class MusicPlaybackObserver {
         guard let runningPID, !requestPending, CACurrentMediaTime() >= nextRequest else { return }
         requestPending = true
         queue.async { [weak self] in
-            let result = Self.readPlayback()
+            // Preserve the script fallback for authorization and nonstandard Music replies.
+            let result = Self.playbackFields(pid: runningPID) ?? Self.readPlayback()
             let timestamp = CACurrentMediaTime()
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
@@ -90,8 +103,25 @@ final class MusicPlaybackObserver {
                 let refreshAgain = self.refreshPending
                 self.refreshPending = false
                 guard self.musicPID == runningPID else { return }
+                if refreshAgain && self.awaitingTrack && result != "denied" {
+                    // This query started before the track notification.
+                    self.nextRequest = 0
+                    self.refresh()
+                    return
+                }
                 let snapshot = Snapshot(reply: result, timestamp: timestamp)
                 self.permissionDenied = result == "denied"
+                // Music can announce the next track just before its scripting
+                // interface switches. Do not paint the stale reply again.
+                if let notice = self.trackNoticeTime, timestamp - notice < 0.5,
+                   let snapshot, snapshot.track == self.lyricsTrack {
+                    self.nextRequest = timestamp + 0.08
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+                        guard let self, self.trackNoticeTime == notice, self.musicPID == runningPID else { return }
+                        self.refresh()
+                    }
+                    return
+                }
                 // Keep a good position through one failed query. Explicit pauses take effect immediately.
                 if snapshot == nil, result != "idle", !self.permissionDenied, self.isPlaying, !self.missedReading {
                     self.missedReading = true
@@ -107,11 +137,21 @@ final class MusicPlaybackObserver {
                 let longIdle = self.receivesNotifications && timestamp - (self.idleSince ?? timestamp) >= 10
                 self.nextRequest = timestamp + (self.permissionDenied ? 15 : (longIdle ? 2 : 1))
                 let wasPlaying = self.isPlaying
+                let previous = self.snapshot
                 self.snapshot = snapshot
                 if let snapshot {
+                    self.trackNoticeTime = nil
+                    self.nextPositionCheck = max(self.nextPositionCheck, timestamp + 0.25)
+                    if let previous, previous.track == snapshot.track,
+                       previous.hasJumped(to: snapshot.elapsed, at: timestamp) {
+                        self.onTimelineReset?()
+                    }
                     let previousTrack = self.lyricsTrack
                     self.refreshLyrics(for: snapshot.track)
-                    if let previousTrack, previousTrack != snapshot.track { self.onTrackChange?() }
+                    if let previousTrack, previousTrack != snapshot.track {
+                        self.onTimelineReset?()
+                        self.onTrackChange?()
+                    }
                 }
                 if wasPlaying != self.isPlaying { self.onPlaybackChange?() }
                 if refreshAgain && result != "denied" {
@@ -122,7 +162,90 @@ final class MusicPlaybackObserver {
         }
     }
 
+    static func announcesNewTrack(_ info: [AnyHashable: Any]?, previous: MusicTrack) -> Bool {
+        guard info?["Player State"] as? String == "Playing",
+              let title = info?["Name"] as? String, !title.isEmpty else { return false }
+        if title != previous.title { return true }
+        guard let artist = info?["Artist"] as? String, !artist.isEmpty else { return false }
+        return artist != previous.artist
+    }
+
+    // Query just the playhead between metadata polls. Confirm discontinuities
+    // with a full snapshot so a new song never uses the previous song's cues.
+    func checkPosition(at now: CFTimeInterval) {
+        guard now >= nextPositionCheck, !positionPending, !requestPending,
+              !awaitingTrack, let snapshot, let pid = musicPID else { return }
+        nextPositionCheck = now + 0.25
+        positionPending = true
+        queue.async { [weak self] in
+            let position = Self.readPosition(pid: pid)
+            let time = CACurrentMediaTime()
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.positionPending = false
+                guard self.musicPID == pid, !self.requestPending, !self.awaitingTrack,
+                      self.snapshot?.timestamp == snapshot.timestamp else { return }
+                guard let position else {
+                    self.nextPositionCheck = time + 5
+                    return
+                }
+                if snapshot.hasJumped(to: position, at: time) {
+                    self.nextRequest = 0
+                    self.refresh()
+                }
+            }
+        }
+    }
+
+    private static func musicProperty(_ code: OSType, pid: pid_t, of container: NSAppleEventDescriptor? = nil)
+        -> NSAppleEventDescriptor? {
+        let event = NSAppleEventDescriptor(eventClass: AEEventClass(kAECoreSuite),
+                                           eventID: AEEventID(kAEGetData),
+                                           targetDescriptor: NSAppleEventDescriptor(processIdentifier: pid),
+                                           returnID: AEReturnID(kAutoGenerateReturnID),
+                                           transactionID: AETransactionID(kAnyTransactionID))
+        let property = NSAppleEventDescriptor.record()
+        property.setDescriptor(NSAppleEventDescriptor(typeCode: typeProperty), forKeyword: AEKeyword(keyAEDesiredClass))
+        property.setDescriptor(NSAppleEventDescriptor(enumCode: OSType(formPropertyID)), forKeyword: AEKeyword(keyAEKeyForm))
+        property.setDescriptor(NSAppleEventDescriptor(typeCode: code), forKeyword: AEKeyword(keyAEKeyData))
+        property.setDescriptor(container ?? NSAppleEventDescriptor.null(), forKeyword: AEKeyword(keyAEContainer))
+        guard let specifier = property.coerce(toDescriptorType: typeObjectSpecifier) else { return nil }
+        event.setParam(specifier, forKeyword: AEKeyword(keyDirectObject))
+        guard let reply = try? event.sendEvent(options: [.waitForReply, .neverInteract], timeout: 0.2),
+              reply.paramDescriptor(forKeyword: AEKeyword(keyErrorNumber))?.int32Value ?? 0 == 0 else { return nil }
+        return reply.paramDescriptor(forKeyword: AEKeyword(keyDirectObject))
+    }
+
+    static func readPosition(pid: pid_t) -> Double? {
+        musicProperty(0x70506F73, pid: pid)?.coerce(toDescriptorType: DescType(typeIEEE64BitFloatingPoint))?.doubleValue
+    }
+
+    // Read the same Music.sdef properties on the serial playback queue without
+    // spawning an interpreter. Resolve pTrk once and read pPos last for sync.
+    static func playbackFields(pid: pid_t) -> String? {
+        guard let state = musicProperty(0x70506C53, pid: pid) else { return nil } // pPlS
+        switch state.enumCodeValue {
+        case 0x6B505350: break // kPSP
+        case 0x6B505353, 0x6B505370, 0x6B505346, 0x6B505352: return "idle"
+        default: return nil
+        }
+        guard let track = musicProperty(0x7054726B, pid: pid), track.descriptorType == typeObjectSpecifier else { return nil }
+        func field(_ code: OSType) -> NSAppleEventDescriptor? {
+            musicProperty(code, pid: pid, of: track)
+        }
+        guard let duration = field(0x70447572)?.coerce(toDescriptorType: DescType(typeIEEE64BitFloatingPoint))?.doubleValue,
+              let title = field(0x706E616D)?.stringValue, // pnam
+              let artist = field(0x70417274)?.stringValue, // pArt
+              let album = field(0x70416C62)?.stringValue, // pAlb
+              let number = field(0x7054724E)?.int32Value, // pTrN
+              let disc = field(0x7044734E)?.int32Value, // pDsN
+              let position = readPosition(pid: pid) else { return nil }
+        return [String(position), String(duration), title, artist, album, String(number), String(disc)]
+            .joined(separator: "\u{1e}")
+    }
+
     var isPlaying: Bool { snapshot != nil }
+    var isLoadingLyrics: Bool { awaitingTrack || (lyricsRequest != nil && nextLyricsRequest == 0) }
 
     struct LyricCue: Equatable {
         let track: MusicTrack
@@ -130,7 +253,7 @@ final class MusicPlaybackObserver {
     }
 
     func currentDisplay() -> (SyncedLyrics.Display, LyricCue?) {
-        guard let snapshot, snapshot.track == lyricsTrack else { return (.init(), nil) }
+        guard !awaitingTrack, let snapshot, snapshot.track == lyricsTrack else { return (.init(), nil) }
         if let lyrics {
             let display = lyrics.display(at: snapshot.position(at: CACurrentMediaTime()),
                                          trackDuration: snapshot.track.duration, leadTime: Self.lyricLeadTime)
@@ -148,6 +271,7 @@ final class MusicPlaybackObserver {
             self.playerObserver = nil
         }
         refreshPending = false
+        trackNoticeTime = nil
         musicPID = nil
         snapshot = nil
         lyricsRequest?.cancel()
@@ -212,8 +336,8 @@ final class MusicPlaybackObserver {
 
     struct Snapshot {
         let track: MusicTrack
-        private let elapsed: Double
-        private let timestamp: CFTimeInterval
+        fileprivate let elapsed: Double
+        fileprivate let timestamp: CFTimeInterval
 
         init?(reply: String, timestamp: CFTimeInterval) {
             let fields = reply.split(separator: "\u{1e}", omittingEmptySubsequences: false)
@@ -226,6 +350,10 @@ final class MusicPlaybackObserver {
                                duration: duration, trackNumber: Int(fields[5]) ?? 0, discNumber: Int(fields[6]) ?? 0)
             self.elapsed = position
             self.timestamp = timestamp
+        }
+
+        func hasJumped(to value: Double, at time: CFTimeInterval) -> Bool {
+            value.isFinite && value >= 0 && abs(value - position(at: time)) > 0.5
         }
 
         func position(at time: CFTimeInterval) -> Double {

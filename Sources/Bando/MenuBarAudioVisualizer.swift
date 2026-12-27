@@ -6,10 +6,9 @@ import QuartzCore
 
 final class MenuBarAudioVisualizer: NSObject {
     private static let equalizerSize = CGSize(width: 100, height: 24)
-    private static let inwardOffset: CGFloat = 3
+    private static let inwardOffset = MenuBarSpace.inwardOffset
     private static let equalizerNotchOffset: CGFloat = 5
     private static let minimumLyricWidth = CGFloat(MenuBarSpace.minimumLyricWidth)
-    private static let maximumLyricWidth: CGFloat = 320
     private static let notchNookBundleID = "com.getnotchnook.NotchNookPro"
     private static let playbackEntranceDuration = 0.52
     private static let playbackExitDuration = 0.32
@@ -49,22 +48,32 @@ final class MenuBarAudioVisualizer: NSObject {
     private let menuMonitor = MenuBarMonitor()
     private var displayedSpace: MenuBarSpace?
     private var interactiveSpace: MenuBarSpace?
-    private var nextEdgeCheck: CFTimeInterval = 0
-    private var measuredSpace: MenuBarSpace? { menuMonitor.space ?? interactiveSpace }
+    private var nookPID: pid_t?
+    private var trackingNook = false
+    private var fullscreenPresentation = false
+    private var viewport = LyricViewport.desktop
+    private var foldedHover = FoldedHover()
+    private var edgeSampling = EdgeSampling()
+    private var measuredSpace: MenuBarSpace? {
+        guard let scanned = menuMonitor.space else { return interactiveSpace }
+        return scanned.panelTargets(hits: interactiveSpace, fullscreen: fullscreenPresentation)
+    }
     private var lyricAnchor = LyricAnchor()
     private var desktopTransition = DesktopTransition()
-    private static var minimumSpectrumWidth: Int {
-        Int(ceil(SpectrumView.barSpan)) + 12
+    private(set) var placementPaused = UserDefaults.standard.bool(forKey: "placementPaused") {
+        didSet { UserDefaults.standard.set(placementPaused, forKey: "placementPaused") }
     }
     var automaticPlacement = UserDefaults.standard.object(forKey: "automaticPlacement") as? Bool
         ?? true {
         didSet {
             UserDefaults.standard.set(automaticPlacement, forKey: "automaticPlacement")
+            if automaticPlacement { placementPaused = false }
             updatePosition()
         }
     }
     private var notchNookWindowNumber: Int?
     private var notchHitWindow: Int?
+    private var lowerWindows = Set<Int>()
     private var expansion = NotchNookExpansion()
     private var nextExpansionCheck: CFTimeInterval = 0
     private var showingPlayback = false
@@ -72,7 +81,6 @@ final class MenuBarAudioVisualizer: NSObject {
     private var scrollMonitors: [Any] = []
     private var swipeDelta: CGPoint?
     private var playbackHideTimer: Timer?
-    private var fullscreenWindow: (display: CGRect, id: CGWindowID)?
     private var currentLyric: String?
     private var currentCue: MusicPlaybackObserver.LyricCue?
     private var settledWidth = MenuBarAudioVisualizer.minimumLyricWidth
@@ -83,6 +91,7 @@ final class MenuBarAudioVisualizer: NSObject {
         self.setAudioStatus = setAudioStatus
         super.init()
         lyrics.showsEmptyIndicator = true
+        statusLyrics.showsEmptyIndicator = true
         Self.embed(lyrics, in: lyricContainer)
         spectrum.wantsLayer = true
         Self.embed(spectrum, in: equalizerContainer)
@@ -111,7 +120,7 @@ final class MenuBarAudioVisualizer: NSObject {
         container.addSubview(content)
     }
 
-    private static func makePanel(title: String) -> NSPanel {
+    static func makePanel(title: String) -> NSPanel {
         let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
                             backing: .buffered, defer: false)
         panel.title = title
@@ -131,6 +140,16 @@ final class MenuBarAudioVisualizer: NSObject {
         statusItem?.button?.image = statusIcon
         setAudioStatus("재생 대기 중")
         music.onPlaybackChange = { [weak self] in self?.playbackChanged() }
+        music.onTimelineReset = { [weak self] in
+            guard let self else { return }
+            self.currentLyric = nil
+            self.currentCue = nil
+            self.preferredWidth = Self.minimumLyricWidth
+            self.settledWidth = Self.minimumLyricWidth
+            self.lyrics.resetForNewTimeline()
+            self.statusLyrics.resetForNewTimeline()
+            if self.showingPlayback { self.placeLyrics() }
+        }
         music.onTrackChange = { [weak self] in
             guard let self, self.isNotchNookRunning else { return }
             self.brieflyBlurPlayback()
@@ -152,7 +171,12 @@ final class MenuBarAudioVisualizer: NSObject {
             NotificationCenter.default.addObserver(self, selector: #selector(statusItemMoved),
                                                    name: NSWindow.didMoveNotification, object: window)
         }
-        menuMonitor.onUserStop = { [weak self] in self?.automaticPlacement = false }
+        menuMonitor.onUserStop = { [weak self] in
+            guard let self else { return }
+            self.placementPaused = true
+            self.stopMenuMonitor()
+            self.updatePosition()
+        }
         music.startObservingPlayerChanges()
     }
 
@@ -186,6 +210,7 @@ final class MenuBarAudioVisualizer: NSObject {
         lyrics.finishLyricTransition()
         statusLyrics.finishLyricTransition()
         music.onPlaybackChange = nil
+        music.onTimelineReset = nil
         music.onTrackChange = nil
         music.stop()
         NotificationCenter.default.removeObserver(self)
@@ -263,16 +288,40 @@ final class MenuBarAudioVisualizer: NSObject {
     private func updatePanelPositions() {
         guard !desktopTransition.active else { return }
         let screen = NSScreen.screens.first { $0.auxiliaryTopRightArea != nil }
-        let windows = screen == nil ? [] : CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
-            as? [[String: Any]] ?? []
-        let fullscreen = screen.map { hasFullscreenWindow(on: $0, windows: windows) } ?? false
-        lyrics.forceWhite = fullscreen
+        nookPID = NSRunningApplication.runningApplications(withBundleIdentifier: Self.notchNookBundleID).first?.processIdentifier
+        let windows = screen == nil || nookPID == nil ? [] :
+            CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+                as? [NSDictionary] ?? []
+        trackingNook = automaticPlacement && nookPID != nil
+        let options = NSApp.currentSystemPresentationOptions
+        let fullscreen = screen.map { display in
+            // Presentation options belong to the active application. A second
+            // display with its own desktop must keep its regular layout.
+            let activeHere = NSScreen.screens.count == 1 || display == NSScreen.main
+            // A notched display can still reserve the camera strip with the menu hidden.
+            let topInset = display.frame.maxY - display.visibleFrame.maxY
+            return activeHere && (options.contains(.fullScreen) || options.contains(.hideMenuBar) ||
+                (options.contains(.autoHideMenuBar) && topInset <= display.safeAreaInsets.top + 1) ||
+                !NSMenu.menuBarVisible())
+        } ?? false
+        fullscreenPresentation = fullscreen
         statusLyrics.forceWhite = fullscreen
         spectrum.forceWhite = fullscreen
         var level: NSWindow.Level = fullscreen ? .popUpMenu : .statusBar
         notchNookWindowNumber = nil
         let notch = screen.flatMap { notchNookWindow(on: $0, windows: windows) }
         notchHitWindow = notch?.number
+        // Only strictly lower levels can terminate a probe. Same-level overlays
+        // may reorder between snapshots, so keep walking through them.
+        lowerWindows.removeAll(keepingCapacity: true)
+        if let notch {
+            for window in windows {
+                guard let level = window[kCGWindowLayer as String] as? Int,
+                      level < notch.level, level < NSWindow.Level.statusBar.rawValue,
+                      let number = window[kCGWindowNumber as String] as? Int else { continue }
+                lowerWindows.insert(number)
+            }
+        }
         if let notch, notch.level <= level.rawValue {
             level = NSWindow.Level(rawValue: notch.level)
             notchNookWindowNumber = notch.number
@@ -295,39 +344,93 @@ final class MenuBarAudioVisualizer: NSObject {
                 }
             }
         }
-        menuScreen = screen.flatMap { fullscreen || $0.visibleFrame.maxY < $0.frame.maxY ? $0 : nil }
-        checkNotchNookExpansion()
+        menuScreen = screen
         updateMenuMonitor()
+        updateViewport()
+        checkNotchNookExpansion()
         placePlaybackPanels(checkSpace: true)
+    }
+
+    private func updateViewport() {
+        guard let area = menuScreen?.auxiliaryTopRightArea else { viewport = .desktop; return }
+        let end = menuMonitor.space?.right.upperBound
+        viewport = .resolve(fullscreen: fullscreenPresentation, clockVisible: menuMonitor.clockVisible,
+                            scanEnd: end, scanWidth: Int(floor(area.midX) - area.minX),
+                            systemMenuVisible: fullscreenPresentation && end == nil && NSMenu.menuBarVisible())
+        lyrics.forceWhite = viewport != .desktop
+    }
+
+    private func sampleEdges(at now: CFTimeInterval, force: Bool = false) {
+        guard trackingNook, !placementPaused, !expansion.expanded,
+              force || edgeSampling.due(at: now), let window = notchHitWindow,
+              let screen = menuScreen, let area = screen.auxiliaryTopRightArea,
+              let left = screen.auxiliaryTopLeftArea else { return }
+        let hits = Self.interactiveSpace(left: left, right: area, previous: interactiveSpace,
+                                         target: window, lowerWindows: lowerWindows) { point, below in
+            NSWindow.windowNumber(at: point, belowWindowWithWindowNumber: below)
+        }
+        edgeSampling.sampled(at: now, previous: interactiveSpace, current: hits)
+        interactiveSpace = hits
+    }
+
+    static func interactiveSpace(left: CGRect, right: CGRect, previous: MenuBarSpace?,
+                                 target: Int, lowerWindows: Set<Int>,
+                                 nextWindow: (CGPoint, Int) -> Int) -> MenuBarSpace {
+        // Confirm window ordering with a real hit inside the previous wing.
+        // This hint lives only for this synchronous pair of edge scans.
+        var above = 0
+        let leftWidth = Int(left.width / 2)
+        let probe = (previous?.left.lowerBound ?? MenuBarSpace.foldedGap) - 1
+        var cachedHit: Bool?
+        if probe >= MenuBarSpace.foldedGap && probe < leftWidth {
+            let point = CGPoint(x: left.maxX - CGFloat(probe), y: right.midY)
+            let found = hitStackContains(target, lowerWindows: lowerWindows) { below in
+                above = below
+                return nextWindow(point, below)
+            }
+            if !found { above = 0 }
+            cachedHit = found
+        }
+        func hitsNook(_ x: CGFloat) -> Bool {
+            let point = CGPoint(x: x, y: right.midY)
+            return hitStackContains(target, lowerWindows: lowerWindows, startingBelow: above) {
+                nextWindow(point, $0)
+            }
+        }
+        // Still test every outer bracket so a newly detached cover is detected.
+        let l = MenuBarSpace.interactiveRange(width: leftWidth, previousEdge: previous?.left.lowerBound) {
+            if $0 == probe, let cachedHit { return cachedHit }
+            return hitsNook(left.maxX - CGFloat($0))
+        }
+        let r = MenuBarSpace.interactiveRange(width: Int(right.width / 2), previousEdge: previous?.right.lowerBound) {
+            hitsNook(right.minX + CGFloat($0))
+        }
+        return MenuBarSpace(left: l, right: r)
     }
 
     private func checkNotchNookExpansion() {
         let now = CACurrentMediaTime()
-        guard now >= nextExpansionCheck else { return }
+        guard now >= nextExpansionCheck else {
+            sampleEdges(at: now)
+            return
+        }
         nextExpansionCheck = now + 1.0 / 20
+        let previousViewport = viewport
+        updateViewport()
+        if viewport != previousViewport { placeLyrics() }
+        let mouse = trackingNook ? NSEvent.mouseLocation : nil
+        if let mouse, trackingNook, !placementPaused, let screen = menuScreen,
+           let left = screen.auxiliaryTopLeftArea, let right = screen.auxiliaryTopRightArea {
+            foldedHover.sample(mouse, left: left, right: right)
+        }
         let wasExpanded = expansion.expanded
         if let window = notchHitWindow, let screen = menuScreen, let area = screen.auxiliaryTopRightArea {
             // NotchNook's window frame includes transparent space. Hit testing follows
             // its actual interactive area, even without Screen Recording permission.
             let point = CGPoint(x: screen.frame.midX, y: area.minY - expansion.probeDepth)
-            let hit = NSWindow.windowNumber(at: point, belowWindowWithWindowNumber: 0) == window
+            let hit = self.windowIsHit(window, at: point)
             expansion.update(hit: hit, at: now)
-            if automaticPlacement, !expansion.expanded, menuMonitor.space == nil,
-               now >= nextEdgeCheck || wasExpanded, let left = screen.auxiliaryTopLeftArea {
-                nextEdgeCheck = now + 0.10
-                func hitsNook(_ x: CGFloat) -> Bool {
-                    let point = CGPoint(x: x, y: area.midY)
-                    return NSWindow.windowNumber(at: point, belowWindowWithWindowNumber: 0) == window
-                }
-                interactiveSpace = MenuBarSpace(
-                    left: MenuBarSpace.interactiveRange(width: Int(left.width / 2)) {
-                        hitsNook(left.maxX - CGFloat($0))
-                    },
-                    right: MenuBarSpace.interactiveRange(width: Int(area.width / 2)) {
-                        hitsNook(area.minX + CGFloat($0))
-                    }
-                )
-            }
+            sampleEdges(at: now, force: wasExpanded && !expansion.expanded)
         } else {
             expansion = NotchNookExpansion()
             interactiveSpace = nil
@@ -350,7 +453,7 @@ final class MenuBarAudioVisualizer: NSObject {
     }
 
     private func updateMenuMonitor() {
-        guard automaticPlacement, showingPlayback, !hiddenBySwipe, isNotchNookRunning,
+        guard trackingNook, !placementPaused, showingPlayback, !hiddenBySwipe,
               let screen = menuScreen, let left = screen.auxiliaryTopLeftArea,
               let right = screen.auxiliaryTopRightArea,
               let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
@@ -359,26 +462,39 @@ final class MenuBarAudioVisualizer: NSObject {
         }
         let start = ceil(left.midX)
         let end = floor(right.midX)
-        let strip = CGRect(x: start - screen.frame.minX, y: 0, width: end - start, height: floor(right.height))
-        menuMonitor.watch(.init(displayID: id.uint32Value, rect: strip,
-                                leftWidth: Int(left.maxX - start), rightWidth: Int(end - right.minX)))
-        if menuMonitor.space != nil { interactiveSpace = nil }
+        // Keep the existing edge scan unchanged and sample the clock in the same frame.
+        let strip = CGRect(x: start - screen.frame.minX, y: 0, width: floor(right.maxX) - start,
+                           height: floor(right.height))
+        menuMonitor.watch(.init(displayID: id.uint32Value, menuRect: strip,
+                                leftWidth: Int(left.maxX - start), rightWidth: Int(end - right.minX),
+                                scanWidth: Int(end - start)))
         if playbackLink == nil { resetPlacement() }
     }
 
+    func reconnectPlacement() {
+        guard automaticPlacement else { return }
+        placementPaused = false
+        menuMonitor.watch(nil)
+        edgeSampling = EdgeSampling()
+        updatePosition()
+    }
+
     var placementStatusText: String {
+        if placementPaused { return "화면 공유 중단됨 · 화면 감지 재개를 선택하세요" }
         if let space = menuMonitor.space {
             return "화면으로 감지 중 · 가사 간격 " + String(space.right.lowerBound) + "pt"
         }
-        if !CGPreflightScreenCaptureAccess() { return "클릭 영역만 감지 · 커버 감지에 화면 기록 권한 필요" }
-        return interactiveSpace == nil ? "자동 감지 대기 중" : "클릭 영역만 감지 · 화면 연결 대기 중"
+        if !CGPreflightScreenCaptureAccess() { return "가사 기본 위치 · 커버 감지에 화면 기록 권한 필요" }
+        return interactiveSpace == nil ? "자동 감지 대기 중" : "가사 기본 위치 · 화면 연결 대기 중"
     }
 
     private func stopMenuMonitor() {
         menuMonitor.watch(nil)
         interactiveSpace = nil
-        nextEdgeCheck = 0
+        foldedHover = FoldedHover()
+        edgeSampling = EdgeSampling()
         displayedSpace = nil
+        lyricAnchor = LyricAnchor()
     }
 
     private func resetPlacement() {
@@ -388,29 +504,40 @@ final class MenuBarAudioVisualizer: NSObject {
         }
     }
 
-    private func adjustPlaybackSpace(elapsed: CFTimeInterval) {
+    private func adjustPlaybackSpace(at now: CFTimeInterval, elapsed: CFTimeInterval) {
         guard !expansion.expanded else { return }
         let previous = displayedSpace
-        guard previous != measuredSpace || lyricAnchor.isMoving else { return }
+        let measurement = measuredSpace
+        let layoutChanged = previous != measurement || lyricAnchor.isMoving
+        let folded = measurement?.right.lowerBound == 0 && measurement?.left.lowerBound == 0
+        let hoverChanged = foldedHover.advance(folded: folded, elapsed: elapsed,
+                                               animated: !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+        guard layoutChanged else {
+            if hoverChanged { placePlaybackPanels() }
+            return
+        }
         let oldPosition = lyricAnchor.position
-        if let target = measuredSpace {
+        if let target = measurement {
             let animate = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-            lyricAnchor.update(target, at: CACurrentMediaTime(), animated: animate)
+            let boundary = target.lyricBoundary(interactiveEdge: interactiveSpace?.right.lowerBound)
+            lyricAnchor.update(target, at: now, animated: animate, boundary: boundary)
             if let previous, animate, previous.left != target.left || previous.leftOffset != 0 {
-                let moved = target.moving(from: previous, minimumLeft: Self.minimumSpectrumWidth,
+                let moved = target.moving(from: previous, minimumLeft: Int(ceil(SpectrumView.compactSpan)) + 6,
                                           minimumRight: Int(Self.minimumLyricWidth), elapsed: elapsed)
                 displayedSpace = MenuBarSpace(left: moved.left, right: target.right,
-                                              hasCover: target.hasCover, leftOffset: moved.leftOffset)
+                                              hasCover: target.hasCover, leftOffset: moved.leftOffset,
+                                              leftVelocity: moved.leftVelocity)
             } else {
                 displayedSpace = target
             }
         } else {
             displayedSpace = nil
+            lyricAnchor = LyricAnchor()
         }
-        if previous?.left != displayedSpace?.left || previous?.leftOffset != displayedSpace?.leftOffset {
+        if hoverChanged || previous?.left != displayedSpace?.left || previous?.leftOffset != displayedSpace?.leftOffset {
             placeEqualizer()
         }
-        if previous?.right.upperBound != displayedSpace?.right.upperBound || oldPosition != lyricAnchor.position
+        if hoverChanged || previous?.right != displayedSpace?.right || oldPosition != lyricAnchor.position
             || previous?.hasCover != displayedSpace?.hasCover {
             placeLyrics()
         }
@@ -430,7 +557,6 @@ final class MenuBarAudioVisualizer: NSObject {
 
     @objc private func displayChanged() {
         desktopTransition = DesktopTransition()
-        fullscreenWindow = nil
         stopMenuMonitor()
         lyrics.needsDisplay = true
         statusLyrics.needsDisplay = true
@@ -438,7 +564,6 @@ final class MenuBarAudioVisualizer: NSObject {
     }
 
     @objc private func activeSpaceChanged() {
-        fullscreenWindow = nil
         // Both panels already join every Space. Reordering them here would briefly
         // route the current lyric through the fallback status item.
         guard showingPlayback else { return }
@@ -449,19 +574,19 @@ final class MenuBarAudioVisualizer: NSObject {
     private func finishDesktopTransition() -> Bool {
         guard desktopTransition.finishIfStable(at: CACurrentMediaTime(), space: measuredSpace) else { return false }
         nextExpansionCheck = 0
-        nextEdgeCheck = 0
+        edgeSampling = EdgeSampling()
         return true
     }
 
-    private func notchNookWindow(on screen: NSScreen, windows: [[String: Any]]) -> (number: Int, level: Int)? {
-        guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: Self.notchNookBundleID).first,
+    private func notchNookWindow(on screen: NSScreen, windows: [NSDictionary]) -> (number: Int, level: Int)? {
+        guard let nookPID,
               let displayID = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
               let menuArea = screen.auxiliaryTopRightArea else { return nil }
         let display = CGDisplayBounds(displayID.uint32Value)
         let menuStrip = CGRect(x: display.minX, y: display.minY, width: display.width, height: menuArea.height)
         // Window Server lists front to back. Use the lowest NotchNook window along this menu bar.
         for window in windows.reversed() {
-            guard window[kCGWindowOwnerPID as String] as? pid_t == app.processIdentifier,
+            guard window[kCGWindowOwnerPID as String] as? pid_t == nookPID,
                   let level = window[kCGWindowLayer as String] as? Int, level >= NSWindow.Level.statusBar.rawValue,
                   let number = window[kCGWindowNumber as String] as? Int,
                   let bounds = window[kCGWindowBounds as String] as? NSDictionary,
@@ -472,47 +597,22 @@ final class MenuBarAudioVisualizer: NSObject {
         return nil
     }
 
-    private func hasFullscreenWindow(on screen: NSScreen, windows: [[String: Any]]) -> Bool {
-        guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
-              let menuArea = screen.auxiliaryTopRightArea else { return false }
-        let display = CGDisplayBounds(number.uint32Value)
-        let menuBarHidden = screen.visibleFrame.maxY >= screen.frame.maxY
-        let fullscreenMenuBar = windows.contains { window in
-            guard window[kCGWindowOwnerName as String] as? String == "MenuBarAgent",
-                  let bounds = window[kCGWindowBounds as String] as? [String: Any],
-                  let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary) else { return false }
-            return abs(frame.minX - display.minX) <= 2 && abs(frame.maxX - display.maxX) <= 2
-                && abs(frame.maxY - display.minY) <= menuArea.height + 2
-                && frame.height >= menuArea.height - 2
+    private func windowIsHit(_ targetWindow: Int, at point: CGPoint) -> Bool {
+        Self.hitStackContains(targetWindow, lowerWindows: lowerWindows) {
+            NSWindow.windowNumber(at: point, belowWindowWithWindowNumber: $0)
         }
-        let topAllowance = menuArea.height + 2
-        var confirmedWindowStillVisible = false
-        for window in windows {
-            guard window[kCGWindowLayer as String] as? Int == 0,
-                  let id = (window[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
-                  let bounds = window[kCGWindowBounds as String] as? [String: Any],
-                  let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary),
-                  Self.coversDisplay(frame, display: display, topAllowance: topAllowance) else { continue }
-            if menuBarHidden || fullscreenMenuBar || frame.minY < display.minY + menuArea.height - 2 {
-                fullscreenWindow = (display, id)
-                return true
-            }
-            // The menu bar overlay can stop being reported while the same fullscreen window is still visible.
-            if fullscreenWindow?.display == display && fullscreenWindow?.id == id {
-                confirmedWindowStillVisible = true
-            }
-        }
-        if !confirmedWindowStillVisible { fullscreenWindow = nil }
-        return confirmedWindowStillVisible
     }
 
-    private static func coversDisplay(_ frame: CGRect, display: CGRect, topAllowance: CGFloat) -> Bool {
-        // Full-screen windows can extend a few points past the display bounds.
-        let edgeTolerance: CGFloat = 8
-        return ((display.minX - edgeTolerance)...(display.minX + 2)).contains(frame.minX)
-            && ((display.maxX - 2)...(display.maxX + edgeTolerance)).contains(frame.maxX)
-            && ((display.maxY - 2)...(display.maxY + edgeTolerance)).contains(frame.maxY)
-            && ((display.minY - edgeTolerance)...(display.minY + topAllowance)).contains(frame.minY)
+    static func hitStackContains(_ targetWindow: Int, lowerWindows: Set<Int> = [],
+                                 startingBelow: Int = 0, nextWindowBelow: (Int) -> Int) -> Bool {
+        var belowWindow = startingBelow
+        var seen = Set<Int>()
+        while true {
+            let hit = nextWindowBelow(belowWindow)
+            if hit == targetWindow { return true }
+            guard hit != 0, !lowerWindows.contains(hit), seen.insert(hit).inserted else { return false }
+            belowWindow = hit
+        }
     }
 
     private var isNotchNookRunning: Bool {
@@ -521,7 +621,7 @@ final class MenuBarAudioVisualizer: NSObject {
 
     private var notchGap: CGFloat {
         // NotchNook can extend beyond the physical cutout even when collapsed.
-        isNotchNookRunning ? CGFloat(MenuBarSpace.notchGap) - Self.inwardOffset : 10
+        nookPID != nil ? CGFloat(MenuBarSpace.notchGap) - Self.inwardOffset : 10
     }
 
     @objc private func statusItemMoved() {
@@ -531,7 +631,8 @@ final class MenuBarAudioVisualizer: NSObject {
 
     private func placeLyrics(checkSpace: Bool = false) {
         guard !desktopTransition.active else { return }
-        lyrics.alignVisibleEdge = displayedSpace?.hasCover == true
+        lyrics.fitsEntireLine = viewport == .menuHidden
+        lyrics.alignVisibleEdge = fullscreenPresentation || displayedSpace?.hasCover == true || displayedSpace?.right.lowerBound == 0
         let frame = menuScreen?.auxiliaryTopRightArea.flatMap {
             lyricFrame(in: $0, width: preferredWidth)
         }
@@ -557,7 +658,12 @@ final class MenuBarAudioVisualizer: NSObject {
         var aligned = frame
         aligned.origin.y = (frame.minY * scale).rounded() / scale
         aligned.origin.x = (frame.minX * scale).rounded() / scale
-        if panel.frame != aligned { panel.setFrame(aligned, display: true) }
+        let current = panel.frame
+        if current.size != aligned.size {
+            panel.setFrame(aligned, display: true)
+        } else if current.origin != aligned.origin {
+            panel.setFrameOrigin(aligned.origin)
+        }
         // Query WindowServer on layout and Space changes, outside animation frames.
         if !panel.isVisible || (checkSpace && !panel.isOnActiveSpace) {
             if let notchNookWindowNumber {
@@ -569,31 +675,50 @@ final class MenuBarAudioVisualizer: NSObject {
     }
 
     private func equalizerFrame(in menuArea: CGRect) -> CGRect? {
-        let size = Self.equalizerSize
-        let x: CGFloat
-        if let space = displayedSpace {
-            let range = space.left
-            // In a narrow gap beside the folded notch, use the status icon's bar spacing.
-            guard let mode = space.spectrumSize(regularWidth: Int(ceil(SpectrumView.barSpan)),
-                                               compactWidth: Int(ceil(SpectrumView.compactSpan))) else { return nil }
-            spectrum.compact = mode == .compact
-            let span = spectrum.visibleSpan
-            let padding = range.count - Int(ceil(span))
-            // Match the lyric gap when there is room on both sides.
-            let extra = max(0, MenuBarSpace.foldedGap - range.lowerBound)
-            let inset = min(padding / 2, Int(LyricsView.lyricInset - Self.inwardOffset) + extra)
-            let offset = ((size.width + span) / 2).rounded()
-            x = menuArea.maxX - CGFloat(range.lowerBound + inset) - space.leftOffset - offset
+        let placement = Self.equalizerPlacement(in: menuArea, notchGap: notchGap,
+                                                space: displayedSpace, hover: foldedHover.offset)
+        spectrum.compact = placement.compact
+        if let frame = placement.frame, let edge = measuredSpace?.left.lowerBound {
+            let lastBar = frame.midX + spectrum.visibleSpan / 2
+            spectrum.overlap = max(0, lastBar - (menuArea.maxX - CGFloat(edge) - 1))
         } else {
-            spectrum.compact = false
-            x = menuArea.maxX - notchGap - size.width + Self.equalizerNotchOffset
-            guard x >= menuArea.midX else { return nil }
+            spectrum.overlap = 0
         }
-        return CGRect(origin: CGPoint(x: x, y: menuArea.midY - size.height / 2), size: size)
+        return placement.frame
+    }
+
+    static func equalizerPlacement(in menuArea: CGRect, notchGap: CGFloat, space: MenuBarSpace?,
+                                   hover: CGFloat = 0) -> (frame: CGRect?, compact: Bool) {
+        let size = equalizerSize
+        if let space {
+            guard let mode = space.spectrumSize(regularWidth: Int(ceil(SpectrumView.barSpan)),
+                                               compactWidth: Int(ceil(SpectrumView.compactSpan))) else {
+                return (nil, false)
+            }
+            let compact = mode == .compact
+            let span = compact ? SpectrumView.compactSpan : SpectrumView.barSpan
+            let gap = space.spectrumGap(span: span, hover: hover)
+            let x = menuArea.maxX - gap - (size.width + span) / 2
+            guard x >= menuArea.midX else { return (nil, compact) }
+            let frame = CGRect(origin: CGPoint(x: x, y: menuArea.midY - size.height / 2), size: size)
+            return (frame, compact)
+        }
+        let x = menuArea.maxX - notchGap - size.width + equalizerNotchOffset
+        guard x >= menuArea.midX else { return (nil, false) }
+        let frame = CGRect(origin: CGPoint(x: x, y: menuArea.midY - size.height / 2), size: size)
+        return (frame, false)
     }
 
     private func lyricFrame(in menuArea: CGRect, width requested: CGFloat) -> CGRect? {
-        let gap = displayedSpace == nil ? notchGap : lyricAnchor.position - Self.inwardOffset
+        let gap: CGFloat
+        if trackingNook, menuMonitor.space != nil, let space = displayedSpace {
+            let placement = space.lyricPlacement(at: lyricAnchor.position, viewport: fullscreenPresentation ? .menuVisible : .desktop)
+            lyrics.leadingClip = placement.clip
+            gap = max(placement.origin, foldedHover.offset) - Self.inwardOffset
+        } else {
+            lyrics.leadingClip = 0
+            gap = trackingNook ? CGFloat(MenuBarSpace.notchGap) - Self.inwardOffset : notchGap
+        }
         let leftEdge = menuArea.minX + gap
         // Click-only ranges have no information about the other status items.
         let detectedEnd = menuMonitor.space.map { menuArea.minX + CGFloat($0.right.upperBound) }
@@ -606,8 +731,8 @@ final class MenuBarAudioVisualizer: NSObject {
                 iconStart = icon.maxX - iconWidth
             }
         }
-        let rightEdge = MenuBarSpace.lyricLimit(in: menuArea, iconStart: iconStart, detectedEnd: detectedEnd)
-        let width = min(requested, floor(rightEdge - leftEdge))
+        let width = viewport.width(in: menuArea, from: leftEdge, requested: requested,
+                                             iconStart: iconStart, detectedEnd: detectedEnd)
         guard width >= Self.minimumLyricWidth else { return nil }
         let height = menuArea.height
         return CGRect(x: leftEdge, y: menuArea.midY - height / 2, width: width, height: height)
@@ -615,6 +740,7 @@ final class MenuBarAudioVisualizer: NSObject {
 
     private func brieflyBlurPlayback() {
         guard music.isPlaying else { return }
+        edgeSampling = EdgeSampling()
         if playbackBlurTimer == nil {
             lyrics.setPlaybackBlur(true)
             spectrum.setPlaybackBlur(true)
@@ -636,7 +762,8 @@ final class MenuBarAudioVisualizer: NSObject {
     private func setStatusLyricsVisible(_ visible: Bool) {
         guard let statusItem else { return }
         if visible {
-            if statusItem.length != preferredWidth { statusItem.length = preferredWidth }
+            let width = min(preferredWidth, MenuBarSpace.regularLyricWidth)
+            if statusItem.length != width { statusItem.length = width }
         } else if !statusLyricContainer.isHidden {
             statusItem.length = NSStatusItem.squareLength
         }
@@ -680,9 +807,10 @@ final class MenuBarAudioVisualizer: NSObject {
             if finishDesktopTransition() { updatePanelPositions() }
         } else {
             checkNotchNookExpansion()
-            adjustPlaybackSpace(elapsed: elapsed)
+            adjustPlaybackSpace(at: now, elapsed: elapsed)
         }
         guard music.isPlaying else { return }
+        music.checkPosition(at: now)
         let levels = audio.currentLevels()
         if !capturePending, !hasReceivedAudio, levels.max() >= 0.02 {
             hasReceivedAudio = true
@@ -699,7 +827,7 @@ final class MenuBarAudioVisualizer: NSObject {
             if changed {
                 currentLyric = lyric
                 settledWidth = lyric.map {
-                    min(Self.maximumLyricWidth, max(Self.minimumLyricWidth, LyricsView.width(for: $0)))
+                    max(Self.minimumLyricWidth, LyricsView.width(for: $0))
                 } ?? Self.minimumLyricWidth
                 // Keep enough room for both lines until the outgoing one is fully offscreen.
                 width = max(preferredWidth, settledWidth)
@@ -715,9 +843,9 @@ final class MenuBarAudioVisualizer: NSObject {
         }
         lyrics.update(display, cue: cue)
         guard !lyricPanel.isVisible, !desktopTransition.active else { return }
-        if currentLyric != nil { setStatusLyricsVisible(true) }
+        if currentLyric != nil || music.isLoadingLyrics { setStatusLyricsVisible(true) }
         statusLyrics.update(display, cue: cue)
-        if currentLyric == nil && !statusLyrics.isLyricTransitionActive {
+        if currentLyric == nil && !music.isLoadingLyrics && !statusLyrics.isLyricTransitionActive {
             setStatusLyricsVisible(false)
             if waveformChanged { updateStatusSpectrum(refresh: true) }
         }
@@ -923,12 +1051,22 @@ private extension NSView {
     }
 }
 
-private final class LyricsView: NSView {
+final class LyricsView: NSView {
     private static let lyricFont = NSFont.systemFont(ofSize: 11, weight: .medium)
     static let lyricInset = CGFloat(MenuBarSpace.lyricInset)
     private static let dotCueDuration = 0.30
     private static let dotExitDuration = 0.28
     var showsEmptyIndicator = false
+    var leadingClip: CGFloat = 0 {
+        didSet { if leadingClip != oldValue { needsDisplay = true } }
+    }
+    var fitsEntireLine = false {
+        didSet {
+            guard fitsEntireLine != oldValue else { return }
+            lyricLayouts.removeAll(keepingCapacity: true)
+            needsDisplay = true
+        }
+    }
     var alignVisibleEdge = false {
         didSet { if alignVisibleEdge != oldValue { needsDisplay = true } }
     }
@@ -961,6 +1099,7 @@ private final class LyricsView: NSView {
     private struct LyricLayout {
         let line: CTLine
         let baselineOffset: CGFloat
+        let horizontalScale: CGFloat
         let inkHalfHeight: CGFloat
         let leadingBearing: CGFloat
         let glyphs: [(run: CTRun, range: CFRange, trailingFraction: CGFloat)]
@@ -1018,6 +1157,18 @@ private final class LyricsView: NSView {
         needsDisplay = true
     }
 
+    // A new song or a seek invalidates the outgoing line as well as the
+    // current one. Updating to nil normally animates the old line for 300ms.
+    func resetForNewTimeline() {
+        finishLyricTransition()
+        lyric = nil
+        cue = nil
+        countdown = nil
+        dotCueElapsed = nil
+        ending = nil
+        needsDisplay = true
+    }
+
     func finishLyricTransition() {
         guard lyricTransition != nil else { return }
         lyricDisplayLink?.invalidate()
@@ -1038,6 +1189,11 @@ private final class LyricsView: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
+        if leadingClip > 0 {
+            guard leadingClip < bounds.width else { return }
+            NSBezierPath(rect: CGRect(x: leadingClip, y: 0, width: bounds.width - leadingClip,
+                                      height: bounds.height)).addClip()
+        }
         let foreground: NSColor = forceWhite || isDark ? .white : .black
         guard lyric != nil || lyricTransition?.outgoing != nil || ending != nil else {
             if showsEmptyIndicator {
@@ -1127,7 +1283,7 @@ private final class LyricsView: NSView {
         context.saveGState()
         context.clip(to: bounds)
         context.translateBy(x: frame.minX, y: bounds.midY + travel * offset)
-        context.scaleBy(x: scale, y: scale)
+        context.scaleBy(x: min(scale, layout.horizontalScale), y: scale)
         context.setFillColor(color.cgColor)
         context.textMatrix = .identity
         context.textPosition = origin
@@ -1152,7 +1308,7 @@ private final class LyricsView: NSView {
         ]
         let fullLine = CTLineCreateWithAttributedString(NSAttributedString(string: lyric, attributes: attributes))
         let line: CTLine
-        if CTLineGetTypographicBounds(fullLine, nil, nil, nil) > width {
+        if !fitsEntireLine && CTLineGetTypographicBounds(fullLine, nil, nil, nil) > width {
             let token = CTLineCreateWithAttributedString(NSAttributedString(string: "…", attributes: attributes))
             guard let truncated = CTLineCreateTruncatedLine(fullLine, Double(width), .end, token) else { return nil }
             line = truncated
@@ -1177,6 +1333,7 @@ private final class LyricsView: NSView {
         let baselineOffset = ink.isEmpty ? (ascent - descent) / 2 : ink.midY
         let inkHalfHeight = ink.isEmpty ? (ascent + descent) / 2 : ink.height / 2
         let layout = LyricLayout(line: line, baselineOffset: baselineOffset,
+                                 horizontalScale: fitsEntireLine ? min(1, width / max(1, textWidth, ink.maxX)) : 1,
                                  inkHalfHeight: inkHalfHeight, leadingBearing: bearing, glyphs: glyphs)
         if lyricLayouts.count >= 3 { lyricLayouts.removeAll(keepingCapacity: true) }
         lyricLayouts[lyric] = layout
@@ -1208,12 +1365,16 @@ private final class LyricsView: NSView {
 
 }
 
-private final class SpectrumView: NSView {
+final class SpectrumView: NSView {
     private static let barSpacing: CGFloat = 4.1
     private static let barWidth: CGFloat = 1.82
     static var barSpan: CGFloat { CGFloat(AudioSpectrumAnalyzer.barCount - 1) * barSpacing + barWidth }
     private static let compactSpacing: CGFloat = 1.05
     private static let compactWidth: CGFloat = 0.8
+    var overlap: CGFloat = 0 {
+        didSet { if overlap != oldValue { needsDisplay = true } }
+    }
+    private var renderedOverlap: CGFloat = 0
     var compact = false {
         didSet { if compact != oldValue { needsDisplay = true } }
     }
@@ -1247,8 +1408,14 @@ private final class SpectrumView: NSView {
             if displayed[index] < 0.01 { displayed[index] = 0 }
         }
         let changed = displayed != previous
-        if changed { needsDisplay = true }
+        // Keep integrating every frame, but only invalidate the layer when
+        // at least one capsule crosses its existing 1/8 pt rendering step.
+        if changed && barHeightsChanged { needsDisplay = true }
         return changed
+    }
+
+    var barHeightsChanged: Bool {
+        bars.indices.contains { barHeight(at: $0) != renderedHeights[$0] }
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -1258,10 +1425,22 @@ private final class SpectrumView: NSView {
 
     override var wantsUpdateLayer: Bool { true }
 
+    private var barLayout: (bounds: CGRect, compact: Bool, white: Bool)?
+    private weak var barParent: CALayer?
+    private var renderedHeights = SIMD32<Double>.zero
+
+    private func barHeight(at index: Int) -> CGFloat {
+        let width = compact ? Self.compactWidth : Self.barWidth
+        let extra = CGFloat(displayed[index]) * ((compact ? 12 : 16) - width)
+        return width + (extra * 8).rounded() / 8
+    }
+
     override func updateLayer() {
         guard let layer else { return }
-        let dark = effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
-        let color = forceWhite || dark ? CGColor.white : CGColor.black
+        let white = forceWhite || effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        let layoutChanged = barParent !== layer || barLayout?.bounds != bounds ||
+            barLayout?.compact != compact || barLayout?.white != white
+        let color = white ? CGColor.white : CGColor.black
         let spacing = compact ? Self.compactSpacing : Self.barSpacing
         let width = compact ? Self.compactWidth : Self.barWidth
         let center = CGFloat(bars.count - 1) / 2
@@ -1269,17 +1448,27 @@ private final class SpectrumView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for (index, bar) in bars.enumerated() {
-            if bar.superlayer !== layer { layer.addSublayer(bar) }
-            if bar.backgroundColor != color { bar.backgroundColor = color }
-            let x = bounds.midX + (CGFloat(index) - center) * spacing
-            let position = CGPoint(x: x, y: bounds.midY)
-            if bar.position != position { bar.position = position }
-            let extra = CGFloat(displayed[index]) * ((compact ? 12 : 16) - width)
-            let height = width + (extra * 8).rounded() / 8
-            if bar.bounds.height != height || bar.bounds.width != width {
+            if layoutChanged {
+                if bar.superlayer !== layer { layer.addSublayer(bar) }
+                bar.backgroundColor = color
+                bar.position = CGPoint(x: bounds.midX + (CGFloat(index) - center) * spacing, y: bounds.midY)
                 bar.cornerRadius = width / 2
+            }
+            if layoutChanged || overlap != renderedOverlap {
+                // Fade each capsule as it clears the moving shell.
+                let clearance = CGFloat(bars.count - 1 - index) * spacing - overlap
+                bar.opacity = Float(min(1, max(0, 1 + clearance / width)))
+            }
+            let height = barHeight(at: index)
+            if layoutChanged || renderedHeights[index] != height {
+                renderedHeights[index] = height
                 bar.bounds = CGRect(x: 0, y: 0, width: width, height: height)
             }
+        }
+        renderedOverlap = overlap
+        if layoutChanged {
+            barLayout = (bounds, compact, white)
+            barParent = layer
         }
         CATransaction.commit()
     }

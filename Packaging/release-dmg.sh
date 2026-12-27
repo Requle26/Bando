@@ -28,12 +28,17 @@ if [[ "$mode" == notarized ]]; then
     codesign --force --sign "$DEVELOPER_ID" --timestamp --options runtime \
         --entitlements Packaging/Release.entitlements "$app"
 else
-    codesign --force --sign - "$app"
+    codesign --force --sign "${DEVELOPER_ID:--}" "$app"
 fi
 codesign --verify --deep --strict "$app"
 
 if [[ "$mode" != notarized ]]; then
     ditto "$app" .build/Bando.app
+    # ditto can retain Finder metadata from an earlier local build.
+    if xattr -p com.apple.FinderInfo .build/Bando.app >/dev/null 2>&1; then
+        xattr -d com.apple.FinderInfo .build/Bando.app
+    fi
+    codesign --verify --deep --strict .build/Bando.app
     if [[ "$mode" == app ]]; then
         exit 0
     fi

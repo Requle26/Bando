@@ -23,3 +23,9 @@ test:
 	.build/audio-tests
 	swiftc Sources/Bando/MenuBarSpace.swift Tests/MenuBarSpaceTests.swift -o .build/menu-tests
 	.build/menu-tests
+
+.PHONY: test-panels
+test-panels:
+	mkdir -p .build
+	swiftc $(filter-out Sources/Bando/main.swift,$(wildcard Sources/Bando/*.swift)) Tests/PanelTests.swift -o .build/panel-tests
+	.build/panel-tests

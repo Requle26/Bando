@@ -52,24 +52,101 @@ struct NotchNookExpansion {
     }
 }
 
+// Use display-link ticks, without another timer or a faster capture stream.
+struct EdgeSampling {
+    private var movingUntil: CFTimeInterval = 0
+    private var next: CFTimeInterval = 0
+
+    func due(at now: CFTimeInterval) -> Bool { now + 0.001 >= next }
+
+    mutating func sampled(at now: CFTimeInterval, previous: MenuBarSpace?, current: MenuBarSpace) {
+        if let previous, previous.left.lowerBound != current.left.lowerBound ||
+            previous.right.lowerBound != current.right.lowerBound {
+            movingUntil = now + 0.18
+        }
+        next = now + 1 / (now < movingUntil ? 30.0 : 10.0)
+    }
+}
+
+private func panelRate(inward: Bool) -> CGFloat { inward ? 44 : 32 }
+
+// Exact critically damped step. Keep velocity across scan updates, but discard
+// momentum pointing away from a newly reversed target.
+private func followEdge(_ start: CGFloat, toward end: CGFloat, velocity: inout CGFloat,
+                        elapsed: CFTimeInterval, rate: CGFloat) -> CGFloat {
+    let distance = start - end
+    guard distance != 0 else {
+        velocity = 0
+        return end
+    }
+    let speed = distance * velocity < 0 ? velocity : 0
+    let dt = max(0, elapsed)
+    let decay = exp(-rate * dt)
+    let change = (speed + rate * distance) * dt
+    let remaining = (distance + change) * decay
+    guard remaining * distance > 0 else {
+        velocity = 0
+        return end
+    }
+    velocity = (speed - rate * change) * decay
+    return end + remaining
+}
+
+// The folded shell can grow inside the scanner's blind strip. Keep the
+// pointer estimate separate from the measured edges so it cannot signal an unfold.
+struct FoldedHover {
+    static let travel: CGFloat = 6
+    private var inside = false
+    private static let duration: CFTimeInterval = 0.35
+    private var progress: Double = 0
+    private(set) var offset: CGFloat = 0
+
+    mutating func sample(_ pointer: CGPoint, left: CGRect, right: CGRect) {
+        let margin: CGFloat = inside ? Self.travel : 0
+        inside = pointer.x >= left.maxX - margin && pointer.x <= right.minX + margin &&
+            pointer.y >= right.minY - margin && pointer.y <= right.maxY
+    }
+
+    @discardableResult
+    mutating func advance(folded: Bool, elapsed: CFTimeInterval, animated: @autoclosure () -> Bool) -> Bool {
+        let target = folded && inside ? Self.travel : 0
+        guard offset != target else { return false }
+        let old = offset
+        if folded && animated() {
+            // Reverse along the same curve when the pointer leaves midway.
+            let step = max(0, elapsed) / Self.duration
+            progress += inside ? step : -step
+            if progress >= 1 - 1e-9 { progress = 1 }
+            if progress <= 1e-9 { progress = 0 }
+        } else {
+            progress = target == 0 ? 0 : 1
+        }
+        offset = Self.travel * progress * progress * (3 - 2 * progress)
+        return offset != old
+    }
+}
+
 // Only the NotchNook side selects a destination. Status icons can resize the
 // lyric panel during a transition without restarting the animation.
 struct LyricAnchor {
     private(set) var destination = MenuBarSpace.notchGap
     private(set) var position = CGFloat(MenuBarSpace.notchGap)
-    private var origin = CGFloat(MenuBarSpace.notchGap)
+    private var velocity: CGFloat = 0
+    private var lastTick: CFTimeInterval?
     private var started: CFTimeInterval?
     private var pending: (point: Int, since: CFTimeInterval)?
 
     var isMoving: Bool { started != nil || pending != nil }
 
-    mutating func update(_ space: MenuBarSpace, at now: CFTimeInterval, animated: Bool) {
+    mutating func update(_ space: MenuBarSpace, at now: CFTimeInterval, animated: Bool, boundary: CGFloat = 0) {
         // Detection already includes the text inset and detached cover spacing.
         // Keep the measured displacement instead of rounding up to a wider slot.
         let next = space.right.lowerBound
         guard animated else {
             destination = next
             position = CGFloat(next)
+            velocity = 0
+            lastTick = nil
             started = nil
             pending = nil
             return
@@ -79,37 +156,115 @@ struct LyricAnchor {
         if next == destination {
             pending = nil
         } else {
-            if pending?.point != next { pending = (next, now) }
-            // Filter transient cover jitter, but accept a sustained small displacement.
-            if (next > destination && !smallCoverShift) || now - (pending?.since ?? now) >= 0.065 {
-                origin = position
+            // A continuous retraction is one event, even as its edge keeps moving.
+            if pending?.point != next {
+                let retracting = !smallCoverShift && next < destination && (pending?.point ?? destination) < destination
+                pending = (next, retracting ? (pending?.since ?? now) : now)
+            }
+            let followingInward = started != nil && position > CGFloat(destination) && next < destination && !smallCoverShift
+            if (next > destination && !smallCoverShift) || followingInward ||
+                now - (pending?.since ?? now) >= 0.065 {
+                if started == nil { lastTick = now }
                 destination = next
                 started = now
                 pending = nil
             }
         }
         guard let started else { return }
-        let duration = CGFloat(destination) < origin ? 0.15 : 0.25
-        let t = min(1, max(0, (now - started) / duration))
-        let progress = 1 - pow(1 - t, 3)
-        position = origin + (CGFloat(destination) - origin) * progress
-        if t >= 1 { self.started = nil }
+        // Let the entire line slide behind a newly appearing cover.
+        // Only the main shell needs a hard minimum on the window origin.
+        let end = CGFloat(destination)
+        if !space.hasCover && boundary <= CGFloat(MenuBarSpace.notchGap) {
+            position = max(position, min(end, boundary - 5))
+        }
+        let inward = end < position
+        position = followEdge(position, toward: end, velocity: &velocity,
+                              elapsed: now - (lastTick ?? now), rate: panelRate(inward: inward))
+        lastTick = now
+        if now - started >= (inward ? 0.15 : 0.25) || position == end {
+            position = end
+            velocity = 0
+            self.started = nil
+        }
+    }
+}
+
+// Only the outer end of a fullscreen line depends on menu visibility.
+enum LyricViewport {
+    case desktop, menuVisible, menuHidden
+
+    // A fullscreen Space can report ordinary presentation options while
+    // the camera strip remains reserved. The clock is independent of the
+    // NotchNook artwork and of our own (excluded) status item.
+    static func resolve(fullscreen: Bool, clockVisible: Bool?, scanEnd: Int?,
+                        scanWidth: Int, systemMenuVisible: Bool) -> Self {
+        if clockVisible == false { return .menuHidden }
+        guard fullscreen else { return .desktop }
+        if clockVisible == true { return .menuVisible }
+        return Self.fullscreen(scanEnd: scanEnd, scanWidth: scanWidth, systemMenuVisible: systemMenuVisible)
+    }
+
+    static func clockVisible(pixels: UnsafePointer<UInt8>, width: Int, height: Int,
+                             stride: Int, firstRow: Int = 0) -> Bool? {
+        guard height >= 12, width >= 4 * height, stride >= width * 4 else { return nil }
+        // Skip the privacy dot and rounded corner. Only a black, empty
+        // strip is positive evidence of the hidden fullscreen menu.
+        let columns = (width - 4 * height)..<(width - height)
+        var black = true
+        for y in [height * 2 / 5, height / 2, height * 3 / 5] {
+            var low = 255, high = 0
+            for x in columns {
+                let i = (y - firstRow) * stride + x * 4
+                let value = Int(max(pixels[i], pixels[i + 1], pixels[i + 2]))
+                low = min(low, value)
+                high = max(high, value)
+                if high - low >= 48 { return true }
+            }
+            if high > 12 { black = false }
+        }
+        return black ? false : nil
+    }
+
+    static func fullscreen(scanEnd: Int?, scanWidth: Int, systemMenuVisible: Bool) -> Self {
+        // The status item's frame can outlive the actual menu. Prefer the
+        // captured strip and fall back to AppKit without screen permission.
+        let icons = scanEnd.map { $0 < scanWidth - 1 } ?? systemMenuVisible
+        return icons ? .menuVisible : .menuHidden
+    }
+
+    func width(in area: CGRect, from start: CGFloat, requested: CGFloat,
+               iconStart: CGFloat?, detectedEnd: CGFloat?) -> CGFloat {
+        switch self {
+        case .desktop:
+            return MenuBarSpace.lyricWidth(in: area, from: start, requested: requested,
+                                           iconStart: iconStart, detectedEnd: detectedEnd)
+        case .menuVisible:
+            let end = min(iconStart ?? area.maxX, detectedEnd ?? iconStart ?? area.midX)
+            return min(requested, floor(end - start))
+        case .menuHidden:
+            return min(requested, floor(area.maxX - start))
+        }
     }
 }
 
 // Both ranges run outwards from the corresponding edge of the physical notch.
 struct MenuBarSpace: Equatable {
     static let notchGap = 48
-    // The lyric frame subtracts 3pt, leaving the usual 10pt panel gap.
+    // Inner probe limit, not an extra margin when both wings are folded.
     static let foldedGap = 13
     static let minimumLyricWidth = 44
+    static let regularLyricWidth: CGFloat = 320
     static let lyricInset = 10
+    static let visibleGap: CGFloat = 7
+    static let inwardOffset = CGFloat(lyricInset) - visibleGap
     let left: Range<Int>
     let right: Range<Int>
     var hasCover = false
     // Retain sub-point motion between display ticks. Detection stays on the pixel grid.
     var leftOffset: CGFloat = 0
     var rightOffset: CGFloat = 0
+    var leftVelocity: CGFloat = 0
+    var rightVelocity: CGFloat = 0
 
     enum SpectrumSize { case regular, compact }
 
@@ -117,6 +272,80 @@ struct MenuBarSpace: Equatable {
         if left.count >= regularWidth + 12 { return .regular }
         if left.lowerBound < Self.notchGap && left.count >= compactWidth + 6 { return .compact }
         return nil
+    }
+
+    func lyricBoundary(interactiveEdge: Int?) -> CGFloat {
+        CGFloat(max(interactiveEdge ?? 0, hasCover ? right.lowerBound : 0))
+    }
+
+    // A detached hit can arrive before the pixel scanner identifies the artwork.
+    // Keep its exclusion boundary separate from the animated window position.
+    func lyricPlacement(at position: CGFloat, viewport: LyricViewport = .desktop) -> (origin: CGFloat, clip: CGFloat) {
+        let edge = CGFloat(right.lowerBound)
+        let shell = viewport != .desktop && edge > 0 ? CGFloat(Self.notchGap) : 0
+        let origin = max(position, shell)
+        if hasCover || right.lowerBound > Self.notchGap {
+            return (origin, max(0, edge - origin))
+        }
+        return (origin, 0)
+    }
+
+    // Strip the scanner's inner margins before animating. A black menu bar can
+    // return 48 on both sides even when the entire music widget is folded.
+    func trackingNook(_ hits: Self?) -> Self {
+        let leftEdge = left.lowerBound
+        let rightEdge = right.lowerBound
+        let clear = leftEdge == 3 && rightEdge == Self.foldedGap
+        let ambiguous = (leftEdge == 3 || leftEdge == Self.foldedGap || leftEdge == Self.notchGap) &&
+            (rightEdge == Self.foldedGap || rightEdge == Self.notchGap)
+        let noWings = hits.map { $0.left.lowerBound <= Self.foldedGap &&
+            $0.right.lowerBound == Self.foldedGap } ?? clear
+        if !hasCover, ambiguous, noWings, !left.isEmpty, !right.isEmpty {
+            return Self(left: 0..<left.upperBound, right: 0..<right.upperBound)
+        }
+        guard let hits else { return self }
+        // On a black menu the 48pt scan fallback masks small changes in the
+        // left wing. A positive hit gives its actual edge, even below 48pt.
+        let hitLeft = hits.left.lowerBound
+        let spectrumEdge: Int
+        if hitLeft <= Self.foldedGap {
+            spectrumEdge = leftEdge
+        } else if leftEdge == Self.notchGap {
+            spectrumEdge = hitLeft
+        } else {
+            spectrumEdge = max(leftEdge, hitLeft)
+        }
+        let lyricEdge = max(rightEdge, hits.right.lowerBound)
+        return Self(left: min(spectrumEdge, left.upperBound)..<left.upperBound,
+                    right: min(lyricEdge, right.upperBound)..<right.upperBound, hasCover: hasCover)
+    }
+
+    // Resolve both panels before animation. Only hit tests position the
+    // equalizer; menu icons may change the lyric width, never the left wing.
+    func panelTargets(hits: Self?, fullscreen: Bool) -> Self {
+        let tracked = trackingNook(hits)
+        let folded = tracked.left.lowerBound == 0 && tracked.right.lowerBound == 0
+        let wave = folded ? tracked.left : (hits?.left ?? tracked.left)
+        let end = tracked.right.upperBound
+        // The bright waveform ends inside the black shell in fullscreen.
+        // Reserve the shell even if the clickable region temporarily shrinks.
+        let minimum = fullscreen && !folded ? Self.notchGap : 0
+        let edge = min(end, max(minimum, tracked.right.lowerBound))
+        return Self(left: wave, right: edge..<end, hasCover: tracked.hasCover)
+    }
+
+    func spectrumGap(span: CGFloat, hover: CGFloat = 0) -> CGFloat {
+        let padding = left.count - Int(ceil(span))
+        let gap = CGFloat(left.lowerBound) + leftOffset + min(CGFloat(padding / 2), Self.visibleGap)
+        guard hover > 0 else { return gap }
+        // Keep at least 3pt clear of the app menu in compact mode.
+        return max(gap, min(Self.visibleGap + hover, CGFloat(left.upperBound) - span - 3))
+    }
+
+    static func lyricWidth(in area: CGRect, from start: CGFloat, requested: CGFloat,
+                           iconStart: CGFloat?, detectedEnd: CGFloat?) -> CGFloat {
+        let end = lyricLimit(in: area, iconStart: iconStart, detectedEnd: detectedEnd)
+        return min(requested, regularLyricWidth, floor(end - start))
     }
 
     // The system sharing pill is about 46pt wide and may be composited directly
@@ -134,7 +363,7 @@ struct MenuBarSpace: Equatable {
 
     // A detached cover is separated from the main island by transparent padding.
     // Probe from outside in so that padding isn't mistaken for the outer edge.
-    static func interactiveRange(width: Int, hit: (Int) -> Bool) -> Range<Int> {
+    static func interactiveRange(width: Int, previousEdge: Int? = nil, hit: (Int) -> Bool) -> Range<Int> {
         guard width > notchGap else { return width..<width }
         let step = 16
         var outside = min(width, notchGap + 6 * step)
@@ -142,6 +371,12 @@ struct MenuBarSpace: Equatable {
         while outside > foldedGap {
             var inside = max(foldedGap, outside - step)
             if hit(inside) {
+                // Probe the outer strip first so a new detached tile cannot be
+                // missed. Reuse the last boundary only inside this bracket.
+                if let edge = previousEdge, edge > inside, edge <= outside,
+                   (edge == outside || !hit(edge)), (edge - 1 == inside || hit(edge - 1)) {
+                    return edge..<width
+                }
                 while outside - inside > 1 {
                     let middle = (inside + outside) / 2
                     if hit(middle) { inside = middle } else { outside = middle }
@@ -160,31 +395,33 @@ struct MenuBarSpace: Equatable {
         return hasCover == other.hasCover && close(left, other.left) && close(right, other.right)
     }
 
-    // Spend only part of the panels' transparent inset on outward easing. A sudden
-    // expansion must move the visible content past the new edge on the first frame.
+    // Move the bars over the entire distance. Occlusion is handled by the
+    // spectrum layer, independently of the animated window position.
     func moving(from previous: Self, minimumLeft: Int, minimumRight: Int,
                 elapsed: CFTimeInterval = 1.0 / 60) -> Self {
-        func step(_ current: Range<Int>, _ offset: CGFloat, _ target: Range<Int>,
-                  _ minimum: Int) -> (Range<Int>, CGFloat) {
-            guard current.count >= minimum, target.count >= minimum else { return (target, 0) }
-            let start = CGFloat(current.lowerBound) + offset
+        func step(_ current: Range<Int>, _ offset: CGFloat, _ speed: CGFloat,
+                  _ target: Range<Int>, _ minimum: Int, isSpectrum: Bool) -> (Range<Int>, CGFloat, CGFloat) {
+            guard current.count >= minimum, target.count >= minimum else { return (target, 0, 0) }
             let end = CGFloat(target.lowerBound)
-            let remaining = pow(end > start ? 0.55 : 0.75, max(0, elapsed) * 60)
-            let eased = end + (start - end) * remaining
-            let next = min(max(eased, end - 5), CGFloat(target.upperBound - minimum))
-            guard abs(next - end) > 0.4 else { return (target, 0) }
+            let origin = CGFloat(current.lowerBound) + offset
+            let start = min(isSpectrum ? origin : max(origin, end - 5), CGFloat(target.upperBound - minimum))
+            var velocity = speed
+            let next = followEdge(start, toward: end, velocity: &velocity, elapsed: elapsed,
+                                  rate: panelRate(inward: end < start))
+            guard abs(next - end) > 0.2 else { return (target, 0, 0) }
             let point = Int(next.rounded())
-            return (point..<target.upperBound, next - CGFloat(point))
+            return (point..<target.upperBound, next - CGFloat(point), velocity)
         }
-        let (l, dx) = step(previous.left, previous.leftOffset, left, minimumLeft)
-        let (r, dy) = step(previous.right, previous.rightOffset, right, minimumRight)
-        return Self(left: l, right: r, hasCover: hasCover, leftOffset: dx, rightOffset: dy)
+        let (l, dx, vx) = step(previous.left, previous.leftOffset, previous.leftVelocity, left, minimumLeft, isSpectrum: true)
+        let (r, dy, vy) = step(previous.right, previous.rightOffset, previous.rightVelocity, right, minimumRight, isSpectrum: false)
+        return Self(left: l, right: r, hasCover: hasCover, leftOffset: dx, rightOffset: dy,
+                    leftVelocity: vx, rightVelocity: vy)
     }
 
     // The detached media tile is roughly one menu-bar height wide. On a dark
     // menu bar its black shell blends in, leaving just the smaller artwork visible.
     private static func panelStartAfterCover(pixels: UnsafePointer<UInt8>, width: Int, height: Int,
-                                             stride: Int, rightWidth: Int) -> Int? {
+                                             stride: Int, rightWidth: Int, firstRow: Int) -> Int? {
         // The detached tile moves closer to the camera on shorter menu bars.
         let start = min(notchGap, max(foldedGap, height))
         let limit = min(rightWidth, start + 3 * height)
@@ -192,7 +429,7 @@ struct MenuBarSpace: Equatable {
         let origin = width - rightWidth
         let rows = (height / 4)..<(height - height / 4)
         func brightness(_ x: Int, _ y: Int) -> Int {
-            let i = y * stride + (origin + x) * 4
+            let i = (y - firstRow) * stride + (origin + x) * 4
             return Int(max(pixels[i], pixels[i + 1], pixels[i + 2]))
         }
 
@@ -226,13 +463,25 @@ struct MenuBarSpace: Equatable {
                 if previous < 12 && current - previous >= 5 { lightening += 1 }
                 if current >= 12 { colored += 1 }
             }
-            if darkening * 3 >= rows.count * 2, entering == nil { entering = x }
+            // A progress ring can end just inside the search strip. Its
+            // trailing edge is not the beginning of a black cover shell.
+            if darkening * 3 >= rows.count * 2, entering == nil,
+               brightness(x - min(6, height / 5), height / 2) >= 5 {
+                entering = x
+            }
             if let entering, lightening * 3 >= rows.count * 2,
                (height * 4 / 5...height * 5 / 4).contains(x - entering) {
                 return panelStart(cover: entering..<x)
             }
             if colored * 2 >= rows.count {
-                if artworkStart == nil { artworkStart = x }
+                // Ignore a short, isolated ring fragment before the artwork.
+                // Keep small dark patches inside a single album image.
+                if let first = artworkStart, let last = artworkEnd,
+                   last - first + 1 < height * 2 / 5, x - last > height / 4 {
+                    artworkStart = x
+                } else if artworkStart == nil {
+                    artworkStart = x
+                }
                 artworkEnd = x
             }
         }
@@ -245,7 +494,7 @@ struct MenuBarSpace: Equatable {
     }
 
     static func measure(pixels: UnsafePointer<UInt8>, width: Int, height: Int, stride: Int,
-                        leftWidth: Int, rightWidth: Int) -> Self {
+                        leftWidth: Int, rightWidth: Int, firstRow: Int = 0) -> Self {
         // Work in points. Skip the camera area entirely and read the left strip in reverse.
         func scan(origin: Int, direction: Int, count: Int, from lowerBound: Int) -> Range<Int> {
             guard count > lowerBound else { return count..<count }
@@ -268,7 +517,7 @@ struct MenuBarSpace: Equatable {
                 var edges = 0
                 var litRows = 0
                 for y in (height / 5)..<(height - height / 5) {
-                    let i = y * stride + x * 4
+                    let i = (y - firstRow) * stride + x * 4
                     let j = i - direction * 4
                     let brightness = max(pixels[i], pixels[i + 1], pixels[i + 2])
                     if brightness > 3 { litRows += 1 }
@@ -277,7 +526,13 @@ struct MenuBarSpace: Equatable {
                     // Rounded and antialiased cover edges can span several pixels.
                     let k = i - direction * 12
                     // A wide icon or menu highlight can be uniform horizontally.
-                    let above = max(0, y - 1) * stride + x * 4
+                    let above = (max(0, y - 1) - firstRow) * stride + x * 4
+                    // Uniform backgrounds dominate the strip. An exact BGRA
+                    // match lets us skip all nine channel differences.
+                    let pixel = UnsafeRawPointer(pixels + i).loadUnaligned(as: UInt32.self)
+                    if pixel == UnsafeRawPointer(pixels + j).loadUnaligned(as: UInt32.self),
+                       pixel == UnsafeRawPointer(pixels + above).loadUnaligned(as: UInt32.self),
+                       pixel == UnsafeRawPointer(pixels + k).loadUnaligned(as: UInt32.self) { continue }
                     if (0..<3).contains(where: { channel in
                         let value = Int(pixels[i + channel])
                         return abs(value - Int(pixels[j + channel])) >= threshold ||
@@ -301,13 +556,13 @@ struct MenuBarSpace: Equatable {
             return bestLit.count >= 16 ? bestLit : best
         }
         let start = panelStartAfterCover(pixels: pixels, width: width, height: height,
-                                         stride: stride, rightWidth: rightWidth)
+                                         stride: stride, rightWidth: rightWidth, firstRow: firstRow)
         // Only reclaim the inner strip when the menu background is visible
         // beside the camera. A solid black menu bar gives no reliable edge.
         func innerLimit(origin: Int, direction: Int, count: Int) -> Int {
             guard count >= foldedGap, height > 0 else { return notchGap }
             func isBlack(_ distance: Int) -> Bool {
-                let i = (height / 2) * stride + (origin + direction * distance) * 4
+                let i = (height / 2 - firstRow) * stride + (origin + direction * distance) * 4
                 return max(pixels[i], pixels[i + 1], pixels[i + 2]) <= 3
             }
             if (3..<foldedGap).contains(where: isBlack) {
@@ -335,30 +590,47 @@ final class MenuBarMonitor: NSObject, SCStreamDelegate {
     private let logger = Logger(subsystem: "local.bando.preview", category: "placement")
     struct Region: Equatable {
         let displayID: CGDirectDisplayID
-        let rect: CGRect
+        let menuRect: CGRect
+        // The edge detector uses the middle 60% plus the preceding row.
+        // Keep original menu coordinates for the clock and cover heuristics.
+        var menuHeight: Int { Int(menuRect.height) }
+        var firstRow: Int { max(0, menuHeight / 5 - 1) }
+        var rect: CGRect {
+            CGRect(x: menuRect.minX, y: menuRect.minY + CGFloat(firstRow), width: menuRect.width,
+                   height: CGFloat(menuHeight - menuHeight / 5 - firstRow))
+        }
         let leftWidth: Int
         let rightWidth: Int
+        let scanWidth: Int
     }
 
     private var output: StripOutput?
     private var region: Region?
     private var retryAfter: CFTimeInterval = 0
+    private var firstFrameDeadline: CFTimeInterval?
     private var stream: SCStream?
     private var setup: Task<Void, Never>?
     private let queue = DispatchQueue(label: "local.bando.menu.space", qos: .utility)
     private(set) var space: MenuBarSpace?
+    private(set) var clockVisible: Bool?
 
     var onUserStop: (() -> Void)?
 
     func watch(_ target: Region?) {
-        guard region != target || (target != nil && stream == nil && setup == nil &&
-                                    CACurrentMediaTime() >= retryAfter) else { return }
+        let now = CACurrentMediaTime()
+        // A successful startCapture can still leave us without a usable frame.
+        // Static menu bars may stop delivering frames after the first valid one.
+        let stalled = firstFrameDeadline.map { now >= $0 } ?? false
+        guard region != target || stalled || (target != nil && stream == nil && setup == nil &&
+                                               now >= retryAfter) else { return }
+        firstFrameDeadline = nil
         setup?.cancel()
         setup = nil
         stream?.stopCapture(completionHandler: nil)
         stream = nil
         output = nil
         space = nil
+        clockVisible = nil
         region = target
         guard let target else { return }
         retryAfter = CACurrentMediaTime() + 3
@@ -384,18 +656,24 @@ final class MenuBarMonitor: NSObject, SCStreamDelegate {
                 config.showsCursor = false
                 config.capturesAudio = false
                 let stream = SCStream(filter: filter, configuration: config, delegate: self)
-                let output = StripOutput(region: target) { [weak self] stream, space in
+                let output = StripOutput(region: target) { [weak self] stream, space, clockVisible in
                     guard let self, self.stream === stream else { return }
                     if self.space == nil {
                         self.logger.notice("Menu bar detection active (max \(Self.scanRate, privacy: .public) Hz)")
                     }
+                    self.firstFrameDeadline = nil
                     self.space = space
+                    self.clockVisible = clockVisible
                 }
                 try stream.addStreamOutput(output, type: .screen, sampleHandlerQueue: self.queue)
                 self.output = output
                 self.stream = stream
                 try await stream.startCapture()
-                if Task.isCancelled { try? await stream.stopCapture() }
+                if Task.isCancelled {
+                    try? await stream.stopCapture()
+                } else if self.stream === stream, self.space == nil {
+                    self.firstFrameDeadline = CACurrentMediaTime() + 5
+                }
             } catch {
                 if !Task.isCancelled { self?.stream = nil }
             }
@@ -406,7 +684,9 @@ final class MenuBarMonitor: NSObject, SCStreamDelegate {
         DispatchQueue.main.async { [weak self] in
             guard let self, stream === self.stream else { return }
             self.stream = nil
+            self.firstFrameDeadline = nil
             self.space = nil
+            self.clockVisible = nil
             if (error as NSError).code == SCStreamError.Code.userStopped.rawValue {
                 self.onUserStop?()
             }
@@ -416,20 +696,22 @@ final class MenuBarMonitor: NSObject, SCStreamDelegate {
 
 private final class StripOutput: NSObject, SCStreamOutput {
     let region: MenuBarMonitor.Region
-    let deliver: (SCStream, MenuBarSpace) -> Void
+    let deliver: (SCStream, MenuBarSpace, Bool?) -> Void
     // Accessed only on the stream's serial output queue.
     private var lastDelivered: MenuBarSpace?
+    private var lastClockVisible: Bool?
 
-    init(region: MenuBarMonitor.Region, deliver: @escaping (SCStream, MenuBarSpace) -> Void) {
+    init(region: MenuBarMonitor.Region, deliver: @escaping (SCStream, MenuBarSpace, Bool?) -> Void) {
         self.region = region
         self.deliver = deliver
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
                 of type: SCStreamOutputType) {
-        guard let frames = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false)
-                as? [[SCStreamFrameInfo: Any]],
-              frames.first?[.status] as? Int == SCFrameStatus.complete.rawValue,
+        // Read just the status, without bridging all attachments on every frame.
+        guard let frames = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false),
+              let frame = (frames as NSArray).firstObject as? NSDictionary,
+              frame[SCStreamFrameInfo.status.rawValue] as? Int == SCFrameStatus.complete.rawValue,
               let buffer = sampleBuffer.imageBuffer,
               CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return }
         defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
@@ -437,16 +719,21 @@ private final class StripOutput: NSObject, SCStreamOutput {
         let width = CVPixelBufferGetWidth(buffer)
         let height = CVPixelBufferGetHeight(buffer)
         let stride = CVPixelBufferGetBytesPerRow(buffer)
-        guard height > 0, stride >= width * 4, width == Int(region.rect.width),
-              width >= region.leftWidth + region.rightWidth else { return }
+        guard height > 0, height == Int(region.rect.height), stride >= width * 4, width == Int(region.rect.width),
+              width >= region.scanWidth, region.scanWidth >= region.leftWidth + region.rightWidth else { return }
+        let clock = LyricViewport.clockVisible(pixels: base.assumingMemoryBound(to: UInt8.self),
+                                              width: width, height: region.menuHeight, stride: stride,
+                                              firstRow: region.firstRow)
         let space = MenuBarSpace.measure(pixels: base.assumingMemoryBound(to: UInt8.self),
-                                         width: width, height: height, stride: stride,
-                                         leftWidth: region.leftWidth, rightWidth: region.rightWidth)
+                                         width: region.scanWidth, height: region.menuHeight, stride: stride,
+                                         leftWidth: region.leftWidth, rightWidth: region.rightWidth,
+                                         firstRow: region.firstRow)
         // A slow hover can advance only one point per frame on both sides.
-        if let lastDelivered, lastDelivered.left.lowerBound == space.left.lowerBound,
+        if clock == lastClockVisible, let lastDelivered, lastDelivered.left.lowerBound == space.left.lowerBound,
            lastDelivered.right.lowerBound == space.right.lowerBound,
            lastDelivered.isClose(to: space) { return }
         lastDelivered = space
-        DispatchQueue.main.async { [deliver] in deliver(stream, space) }
+        lastClockVisible = clock
+        DispatchQueue.main.async { [deliver] in deliver(stream, space, clock) }
     }
 }
