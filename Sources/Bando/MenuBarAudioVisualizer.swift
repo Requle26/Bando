@@ -1,3 +1,4 @@
+import Accelerate
 import AppKit
 import CoreImage
 import CoreText
@@ -1135,10 +1136,73 @@ private extension NSView {
     }
 }
 
+// Reuse single-channel buffers. The vertical tent filter averages adjacent
+// pixels without drawing copies of the text or blurring the menu behind it.
+private final class LyricBlurMask {
+    let input: CGContext
+    private let output: CGContext
+    private let blended: CGContext
+
+    init?(width: Int, height: Int) {
+        func buffer() -> CGContext? {
+            CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                      bytesPerRow: 0, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0)
+        }
+        guard let input = buffer(), let output = buffer(), let blended = buffer() else { return nil }
+        self.input = input
+        self.output = output
+        self.blended = blended
+    }
+
+    func image(bounds: CGRect, radius: Int, strength: CGFloat, render: (CGContext) -> Void) -> CGImage? {
+        input.saveGState()
+        input.scaleBy(x: CGFloat(input.width) / bounds.width, y: CGFloat(input.height) / bounds.height)
+        input.translateBy(x: -bounds.minX, y: -bounds.minY)
+        input.setFillColor(gray: 0, alpha: 1)
+        input.fill(bounds)
+        input.setFillColor(gray: 1, alpha: 1)
+        render(input)
+        input.restoreGState()
+        // Keep the same text rasterization when motion ends. Skip both filters
+        // once the blur contribution is below the mask's precision.
+        if strength < 0.5 / 1024 { return input.makeImage() }
+
+        func pixels(_ bitmap: CGContext) -> vImage_Buffer {
+            vImage_Buffer(data: bitmap.data, height: vImagePixelCount(bitmap.height),
+                          width: vImagePixelCount(bitmap.width), rowBytes: bitmap.bytesPerRow)
+        }
+        var src = pixels(input)
+        var dst = pixels(output)
+        let flags = vImage_Flags(kvImageBackgroundColorFill | kvImageDoNotTile)
+        let length = UInt32(2 * radius + 1)
+        let result = vImageTentConvolve_Planar8(&src, &dst, nil, 0, 0, length, 1, 0, flags)
+        guard result == kvImageNoError else { return nil }
+        // Blend the two aligned masks, keeping total coverage constant.
+        let weight = Int16((strength * 1024).rounded())
+        let weights: [Int16] = [1024 - weight, weight]
+        var mix = pixels(blended)
+        let status = withUnsafePointer(to: &src) { sharp in
+            withUnsafePointer(to: &dst) { blurred in
+                withUnsafePointer(to: &mix) { destination in
+                    var sources: [UnsafePointer<vImage_Buffer>?] = [sharp, blurred]
+                    var target: UnsafePointer<vImage_Buffer>? = destination
+                    return vImageMatrixMultiply_Planar8(&sources, &target, 2, 1, weights,
+                                                1024, nil, nil, vImage_Flags(kvImageDoNotTile))
+                }
+            }
+        }
+        return status == kvImageNoError ? blended.makeImage() : nil
+    }
+}
+
 final class LyricsView: NSView {
     private static let lyricFont = NSFont.systemFont(ofSize: 11, weight: .medium)
     static let lyricInset = CGFloat(MenuBarSpace.lyricInset)
     private static let dotCueDuration = 0.30
+    private static let lineTransitionDuration = 0.30
+    // Fixed exposure keeps motion blur consistent across 60 and 120 Hz displays.
+    private static let exposure = 1.0 / 24
+    private var blurMask: LyricBlurMask?
     private static let dotExitDuration = 0.28
     var showsEmptyIndicator = false
     var leadingClip: CGFloat = 0 {
@@ -1202,9 +1266,8 @@ final class LyricsView: NSView {
                 let outgoing = ending == nil ? self.lyric : nil
                 let visibleDots = ending?.dotEntryProgress == 1 ? 1 : countdown
                 let dots = showsEmptyIndicator && self.lyric == nil && lyric != nil ? visibleDots : nil
-                let duration = lyric == nil ? 0.30 : SyncedLyrics.entryDuration
                 lyricTransition = LyricTransition(outgoing: outgoing, dotProgress: dots,
-                                                  startedAt: CACurrentMediaTime(), duration: duration)
+                                                  startedAt: CACurrentMediaTime(), duration: Self.lineTransitionDuration)
                 if lyricDisplayLink == nil {
                     let link = displayLink(target: self, selector: #selector(refreshLyricFrame(_:)))
                     link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
@@ -1307,7 +1370,9 @@ final class LyricsView: NSView {
                 }
             } else {
                 let outgoingOffset = lyricTravel * Self.scrollProgress(fraction)
-                drawContent(transition.outgoing, verticalOffset: outgoingOffset, foreground: foreground)
+                let previous = Self.scrollProgress(max(0, fraction - Self.exposure / transition.duration))
+                drawContent(transition.outgoing, verticalOffset: outgoingOffset, foreground: foreground,
+                            movement: outgoingOffset / lyricTravel - previous)
             }
             drawContent(lyric, verticalOffset: 0, foreground: foreground, reveal: fraction)
         } else {
@@ -1344,38 +1409,50 @@ final class LyricsView: NSView {
     private var lyricTravel: CGFloat { bounds.height / 2 + 9 }
 
     private func drawContent(_ lyric: String?, verticalOffset: CGFloat, foreground: NSColor,
-                             reveal: CGFloat? = nil) {
+                             reveal: CGFloat? = nil, movement: CGFloat = 0) {
         guard let lyric else { return }
         let lineHeight: CGFloat = 15
         let inset = Self.lyricInset
         let frame = CGRect(x: bounds.minX + inset, y: bounds.midY - lineHeight / 2 + verticalOffset,
                            width: bounds.width - inset * 2, height: lineHeight)
-        drawLyric(lyric, in: frame, color: foreground, reveal: reveal)
+        drawLyric(lyric, in: frame, color: foreground, reveal: reveal, movement: movement)
     }
 
-    private func drawLyric(_ lyric: String, in frame: CGRect, color: NSColor, reveal: CGFloat?) {
+    private func drawLyric(_ lyric: String, in frame: CGRect, color: NSColor, reveal: CGFloat?, movement: CGFloat) {
         guard frame.width > 0, let context = NSGraphicsContext.current?.cgContext,
               let layout = lyricLayout(for: lyric, width: frame.width) else { return }
         let bearing = alignVisibleEdge ? layout.leadingBearing : 0
-        // Keep the entire line inside the viewport while it slides and fades.
+        // Slide fully opaque text past either edge of the same clip.
         let halfHeight = bounds.height / 2 - 2
         guard halfHeight > 0 else { return }
         let scale = min(1, halfHeight / max(1, layout.inkHalfHeight))
-        let travel = max(0, halfHeight - layout.inkHalfHeight * scale)
         let offset = (frame.midY - bounds.midY) / lyricTravel
+        let travel = bounds.height / 2 + layout.inkHalfHeight * scale + 1
         let origin = CGPoint(x: -bearing, y: -layout.baselineOffset)
         context.saveGState()
         context.clip(to: bounds)
-        context.translateBy(x: frame.minX, y: bounds.midY + travel * offset)
-        context.scaleBy(x: min(scale, layout.horizontalScale), y: scale)
+        func render(in target: CGContext) {
+            target.translateBy(x: frame.minX, y: bounds.midY + travel * offset)
+            target.scaleBy(x: min(scale, layout.horizontalScale), y: scale)
+            // Preserve fractional baselines as the last few frames settle.
+            target.setShouldSubpixelPositionFonts(true)
+            target.setShouldSubpixelQuantizeFonts(false)
+            target.textMatrix = .identity
+            if let reveal {
+                drawFollowingGlyphs(layout, at: origin, progress: reveal, travel: travel / scale, in: target)
+            } else {
+                target.textPosition = origin
+                CTLineDraw(layout.line, target)
+            }
+        }
+
+        let strength = reveal.map(Self.entryStrength) ?? min(1, travel * movement * 0.52 / 3.5)
         context.setFillColor(color.cgColor)
-        context.textMatrix = .identity
-        context.textPosition = origin
-        if let reveal {
-            drawFollowingGlyphs(layout, at: origin, progress: reveal, travel: travel, in: context)
+        if let mask = motionMask(strength: strength, in: context, render: render) {
+            context.clip(to: bounds, mask: mask)
+            context.fill(bounds)
         } else {
-            context.setAlpha(max(0, 1 - abs(offset)))
-            CTLineDraw(layout.line, context)
+            render(in: context)
         }
         context.restoreGState()
     }
@@ -1426,14 +1503,35 @@ final class LyricsView: NSView {
 
     private func drawFollowingGlyphs(_ layout: LyricLayout, at origin: CGPoint, progress: CGFloat,
                                      travel: CGFloat, in context: CGContext) {
-        // Let the incoming line follow a little farther behind without changing either endpoint.
         let followingProgress = progress - 0.32 * progress * (1 - progress)
         for glyph in layout.glyphs {
             let eased = Self.scrollProgress(followingProgress, trailingFraction: glyph.trailingFraction)
-            context.setAlpha(eased)
             context.textPosition = CGPoint(x: origin.x, y: origin.y - travel * (1 - eased))
             CTRunDraw(glyph.run, context, glyph.range)
         }
+    }
+
+    // Bring sharp detail back throughout the second half of the slide.
+    private static func entryStrength(_ progress: CGFloat) -> CGFloat {
+        let t = 2 * min(progress, 1 - progress)
+        return t * t * t * (10 + t * (6 * t - 15))
+    }
+
+    private func motionMask(strength: CGFloat, in context: CGContext,
+                            render: (CGContext) -> Void) -> CGImage? {
+        // A layer-backed AppKit context can report an identity CTM on Retina.
+        // Device space includes the backing scale even in that case.
+        let pixels = context.convertToDeviceSpace(bounds)
+        let width = Int(ceil(pixels.width))
+        let height = Int(ceil(pixels.height))
+        guard width > 0, height > 0 else { return nil }
+        let density = pixels.height / bounds.height
+        if blurMask?.input.width != width || blurMask?.input.height != height {
+            blurMask = LyricBlurMask(width: width, height: height)
+        }
+        let radius = min((height - 1) / 2, Int((3.5 * density).rounded()))
+        guard radius > 0, let blurMask else { return nil }
+        return blurMask.image(bounds: bounds, radius: radius, strength: strength, render: render)
     }
 
     private static func scrollProgress(_ progress: CGFloat, trailingFraction: CGFloat = 0) -> CGFloat {
