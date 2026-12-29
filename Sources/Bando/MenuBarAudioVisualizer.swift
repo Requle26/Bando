@@ -629,6 +629,11 @@ final class MenuBarAudioVisualizer: NSObject {
 
     private func placeEqualizer(checkSpace: Bool = false) {
         let frame = menuScreen?.auxiliaryTopLeftArea.flatMap { equalizerFrame(in: $0) }
+        if equalizerPanel.isVisible != (frame != nil), let scan = menuMonitor.space {
+            let hit = interactiveSpace?.left.lowerBound ?? -1
+            let room = displayedSpace?.left.count ?? -1
+            logger.notice("Waveform visible=\(frame != nil) hit=\(hit) scan=\(scan.left.lowerBound)...\(scan.left.upperBound) room=\(room)")
+        }
         place(equalizerPanel, at: frame, checkSpace: checkSpace)
         updateStatusSpectrum()
     }

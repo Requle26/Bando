@@ -120,7 +120,7 @@ struct PanelTests {
         precondition(lastInk[0] > lastInk[1] && lastInk[0] == lastInk[2])
         print("AppKit lyric panel widths", widths, "first ink pixels", firstInk)
 
-        // Menu-bar pixel scans cannot affect equalizer placement; only the hit-tested notch edge can.
+        // When both menus have enough space, keep the same hit-tested position.
         let menuBarArea = CGRect(x: 1010, y: 1131, width: 790, height: 38)
         let foldedNook = MenuBarSpace(left: 13..<395, right: 13..<395)
         let expandedNook = MenuBarSpace(left: 80..<395, right: 80..<395)
@@ -145,6 +145,53 @@ struct PanelTests {
             in: menuBarArea, notchGap: 42, space: narrowNook
         )
         precondition(compactPlacement.frame != nil && compactPlacement.compact)
+        // A fullscreen menu can appear and disappear without moving the notch.
+        for fullscreen in [false, true] {
+            for (hits, edge) in [(foldedNook, 0), (expandedNook, 80)] {
+                let minimum = edge == 0 ? 24 : 80
+                for room in [200, minimum, minimum - 1, 0, -2, 200] {
+                    let end = max(3, edge + room)
+                    let measured = MenuBarSpace(left: 3..<end, right: 13..<314)
+                    let target = measured.panelTargets(hits: hits, fullscreen: fullscreen)
+                    let placement = MenuBarAudioVisualizer.equalizerPlacement(
+                        in: menuBarArea, notchGap: 42, space: target, hover: edge == 0 ? 6 : 0)
+                    precondition((placement.frame != nil) == (room >= minimum))
+                    if let frame = placement.frame {
+                        let span = placement.compact ? SpectrumView.compactSpan : SpectrumView.barSpan
+                        precondition(frame.midX - span / 2 >= menuBarArea.maxX - CGFloat(end) + 3)
+                    }
+                    precondition(target.right.upperBound == 314)
+                }
+            }
+        }
+        // Render the final Resolve menu title at the screenshot's ~21pt clearance.
+        for dark in [false, true] {
+            let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 1000, pixelsHigh: 38,
+                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 32)!
+            let title = NSAttributedString(string: "Color     Fairlight", attributes: [
+                .font: NSFont.menuBarFont(ofSize: 13), .foregroundColor: dark ? NSColor.white : NSColor.black
+            ])
+            for clearance in [150, 21, 8, 150] {
+                NSGraphicsContext.saveGraphicsState()
+                NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmap)
+                (dark ? NSColor.black : NSColor.white).setFill()
+                NSRect(x: 0, y: 0, width: 1000, height: 38).fill()
+                title.draw(at: CGPoint(x: 390 - CGFloat(clearance) - title.size().width,
+                                       y: (38 - title.size().height) / 2))
+                NSGraphicsContext.restoreGraphicsState()
+                let measured = MenuBarSpace.measure(pixels: bitmap.bitmapData!, width: 1000, height: 38,
+                    stride: bitmap.bytesPerRow, leftWidth: 390, rightWidth: 390)
+                for hits in [foldedNook, nil] {
+                    for fullscreen in [false, true] {
+                        let target = measured.panelTargets(hits: hits, fullscreen: fullscreen)
+                        let placement = MenuBarAudioVisualizer.equalizerPlacement(
+                            in: menuBarArea, notchGap: 42, space: target)
+                        precondition((placement.frame != nil) == (clearance == 150), "dark=\(dark) clearance=\(clearance) measured=\(measured.left) ink=\(String(describing: measured.leftInk.first)) target=\(target.left)")
+                    }
+                }
+            }
+        }
         let layeredWindows = [17, 23, 41]
         var hitIndex = 0
         precondition(MenuBarAudioVisualizer.hitStackContains(41) { belowWindow in

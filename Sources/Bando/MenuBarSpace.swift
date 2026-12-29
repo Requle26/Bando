@@ -281,6 +281,9 @@ struct MenuBarSpace: Equatable {
     let left: Range<Int>
     let right: Range<Int>
     var hasCover = false
+    // The widest blank run may be beyond the last menu title. Keep glyph
+    // columns until the independent hit test tells us where the wing ends.
+    var leftInk = IndexSet()
     // Retain sub-point motion between display ticks. Detection stays on the pixel grid.
     var leftOffset: CGFloat = 0
     var rightOffset: CGFloat = 0
@@ -341,12 +344,23 @@ struct MenuBarSpace: Equatable {
                     right: min(lyricEdge, right.upperBound)..<right.upperBound, hasCover: hasCover)
     }
 
-    // Resolve both panels before animation. Only hit tests position the
-    // equalizer; menu icons may change the lyric width, never the left wing.
+    // The hit test locates the wing, but it cannot see application menu titles.
+    // Keep the scan's outer limit even when the two regions overlap.
     func panelTargets(hits: Self?, fullscreen: Bool) -> Self {
         let tracked = trackingNook(hits)
         let folded = tracked.left.lowerBound == 0 && tracked.right.lowerBound == 0
-        let wave = folded ? tracked.left : (hits?.left ?? tracked.left)
+        let wing = folded ? tracked.left : (hits?.left ?? tracked.left)
+        // A rounded wing and its shadow can extend beyond the clickable
+        // boundary. Only check for skipped titles outside the inner padding.
+        // A folded notch has no wing, so retain the entire short menu probe.
+        let hit = hits?.left.lowerBound ?? Self.foldedGap
+        let probe = hit > Self.foldedGap ? hit + Int(Self.visibleGap) : Self.foldedGap
+        let firstTitle = leftInk.integerGreaterThanOrEqualTo(probe)
+        let menu = min(wing.upperBound, left.upperBound, firstTitle ?? left.upperBound)
+        // If the scan jumped past a title and there is no hit test, use the
+        // default shell inset to recover the free space before that title.
+        let origin = hits == nil && firstTitle != nil ? Self.notchGap : wing.lowerBound
+        let wave = min(origin, menu)..<menu
         let end = tracked.right.upperBound
         // The bright waveform ends inside the black shell in fullscreen.
         // Reserve the shell even if the clickable region temporarily shrinks.
@@ -413,7 +427,7 @@ struct MenuBarSpace: Equatable {
         func close(_ a: Range<Int>, _ b: Range<Int>) -> Bool {
             abs(a.lowerBound - b.lowerBound) <= 1 && abs(a.upperBound - b.upperBound) <= 1
         }
-        return hasCover == other.hasCover && close(left, other.left) && close(right, other.right)
+        return leftInk == other.leftInk && hasCover == other.hasCover && close(left, other.left) && close(right, other.right)
     }
 
     // Move the bars over the entire distance. Occlusion is handled by the
@@ -601,8 +615,26 @@ struct MenuBarSpace: Equatable {
         // padding twice if the panel's inset already clears the cover.
         let aligned = start.map { right.lowerBound - $0 <= lyricInset } ?? false
         if let start, aligned { right = start..<right.upperBound }
-        return Self(left: scan(origin: leftWidth - 1, direction: -1, count: leftWidth, from: leftLimit),
-                    right: right, hasCover: aligned)
+        let left = scan(origin: leftWidth - 1, direction: -1, count: leftWidth, from: leftLimit)
+        // Include the blind strip on black fullscreen menus. Vertical contrast
+        // distinguishes text from the solid vertical edge of the black shell.
+        var ink = IndexSet()
+        if height >= 12, left.lowerBound > foldedGap {
+            for distance in foldedGap..<left.lowerBound {
+                let column = (leftWidth - 1 - distance) * 4
+                let top = (height / 5 - firstRow) * stride + column
+                for y in (height / 5 + 1)..<(height - height / 5) {
+                    let i = (y - firstRow) * stride + column
+                    if abs(Int(pixels[i]) - Int(pixels[top])) >= 32 ||
+                        abs(Int(pixels[i + 1]) - Int(pixels[top + 1])) >= 32 ||
+                        abs(Int(pixels[i + 2]) - Int(pixels[top + 2])) >= 32 {
+                        ink.insert(distance)
+                        break
+                    }
+                }
+            }
+        }
+        return Self(left: left, right: right, hasCover: aligned, leftInk: ink)
     }
 }
 
@@ -750,7 +782,7 @@ private final class StripOutput: NSObject, SCStreamOutput {
                                          leftWidth: region.leftWidth, rightWidth: region.rightWidth,
                                          firstRow: region.firstRow)
         // A slow hover can advance only one point per frame on both sides.
-        if clock == lastClock, let lastDelivered, lastDelivered.left.lowerBound == space.left.lowerBound,
+        if clock == lastClock, let lastDelivered, lastDelivered.left == space.left,
            lastDelivered.right.lowerBound == space.right.lowerBound,
            lastDelivered.isClose(to: space) { return }
         lastDelivered = space

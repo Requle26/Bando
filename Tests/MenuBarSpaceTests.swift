@@ -8,14 +8,14 @@ struct MenuBarSpaceTests {
         let width = left + 220 + right
         let stride = width * 4 + 20
         func measure(_ obstacles: [Range<Int>], background: Int = 220,
-                     leftEdge: Int = 40, rightEdge: Int = 40, menu: Int = 390) -> MenuBarSpace {
+                     leftEdge: Int = 40, rightEdge: Int = 40, menu: Int = 390, menuWidth: Int = 390) -> MenuBarSpace {
             var pixels = [UInt8](repeating: 0, count: stride * height)
             for y in 0..<height {
                 for x in 0..<width {
                     let isLeft = x < left
                     let distance = isLeft ? left - x - 1 : x - (width - right)
                     guard distance >= (isLeft ? leftEdge : rightEdge) else { continue }
-                    let occupied = isLeft ? distance >= menu : obstacles.contains { $0.contains(distance) }
+                    let occupied = isLeft ? (menu..<(menu + menuWidth)).contains(distance) : obstacles.contains { $0.contains(distance) }
                     let shade = occupied && (9..<28).contains(y) ? 255 - background : background + distance / 40
                     pixels[y * stride + x * 4] = UInt8(shade)
                 }
@@ -144,7 +144,7 @@ struct MenuBarSpaceTests {
             let raw = MenuBarSpace(left: 37..<300, right: hit..<end)
             let hits = MenuBarSpace(left: 41..<left, right: hit..<right)
             let space = raw.panelTargets(hits: hits, fullscreen: true)
-            precondition(space.right.lowerBound == 48 && space.left == hits.left)
+            precondition(space.right.lowerBound == 48 && space.left == 41..<300)
             let placement = space.lyricPlacement(at: 31, viewport: mode)
             precondition(placement.origin == 48 && placement.clip == 0)
             let start = area.minX + placement.origin - MenuBarSpace.inwardOffset
@@ -304,6 +304,36 @@ struct MenuBarSpaceTests {
         precondition(black.trackingNook(nil).right.lowerBound == 48)
         precondition(tile.trackingNook(compact).right.lowerBound == 97)
         precondition(black.trackingNook(black).left.lowerBound == 48)
+        // A short final menu title can leave a much wider gap on its far side.
+        for fullscreen in [false, true] {
+            for background in [0, 220] {
+                for edge in [0, 41, 80] {
+                    let hit = max(edge, MenuBarSpace.foldedGap)
+                    let hits = MenuBarSpace(left: hit..<left, right: hit..<right)
+                    for remaining in [16, 0, 100, 12, 100] {
+                        let menu = edge + remaining
+                        let scan = measure([], background: background, leftEdge: edge, rightEdge: edge,
+                                           menu: menu, menuWidth: 42)
+                        let target = scan.panelTargets(hits: hits, fullscreen: fullscreen)
+                        let mode = target.spectrumSize(regularWidth: 68, compactWidth: 18)
+                        precondition((mode != nil) == (remaining == 100),
+                                     "background=\(background) edge=\(edge) menu=\(menu) scan=\(scan.left) target=\(target.left)")
+                        if let mode { precondition(mode == .regular) }
+                    }
+                }
+            }
+        }
+        // The visible rounded shell extends a few points beyond its hit area.
+        for fullscreen in [false, true] {
+            let hits = MenuBarSpace(left: 51..<390, right: 98..<395)
+            let shell = MenuBarSpace(left: 58..<240, right: 98..<314, hasCover: true,
+                                     leftInk: IndexSet(integersIn: 47..<56))
+            let free = shell.panelTargets(hits: hits, fullscreen: fullscreen)
+            precondition(free.left == 51..<240)
+            var busy = MenuBarSpace(left: 170..<390, right: shell.right, leftInk: shell.leftInk)
+            busy.leftInk.insert(integersIn: 72..<108)
+            precondition(busy.panelTargets(hits: hits, fullscreen: fullscreen).left == 51..<72)
+        }
         let narrow = folded.trackingNook(compact)
         precondition(narrow.spectrumSize(regularWidth: 68, compactWidth: 18) == .compact)
         precondition(narrow.spectrumGap(span: 17.6) == 5)
