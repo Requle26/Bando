@@ -50,13 +50,16 @@ final class MenuBarAudioVisualizer: NSObject {
     private var interactiveSpace: MenuBarSpace?
     private var nookPID: pid_t?
     private var trackingNook = false
-    private var fullscreenPresentation = false
+    private var presentation = SpacePresentation()
+    private var presentationDisplay: NSNumber?
+    private var systemFullscreen = false
+    private var hiddenMenuByGeometry = false
     private var viewport = LyricViewport.desktop
     private var foldedHover = FoldedHover()
     private var edgeSampling = EdgeSampling()
     private var measuredSpace: MenuBarSpace? {
         guard let scanned = menuMonitor.space else { return interactiveSpace }
-        return scanned.panelTargets(hits: interactiveSpace, fullscreen: fullscreenPresentation)
+        return scanned.panelTargets(hits: interactiveSpace, fullscreen: viewport != .desktop)
     }
     private var lyricAnchor = LyricAnchor()
     private var desktopTransition = DesktopTransition()
@@ -289,7 +292,7 @@ final class MenuBarAudioVisualizer: NSObject {
         guard !desktopTransition.active else { return }
         let screen = NSScreen.screens.first { $0.auxiliaryTopRightArea != nil }
         nookPID = NSRunningApplication.runningApplications(withBundleIdentifier: Self.notchNookBundleID).first?.processIdentifier
-        let windows = screen == nil || nookPID == nil ? [] :
+        let windows = screen == nil ? [] :
             CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
                 as? [NSDictionary] ?? []
         trackingNook = automaticPlacement && nookPID != nil
@@ -304,10 +307,25 @@ final class MenuBarAudioVisualizer: NSObject {
                 (options.contains(.autoHideMenuBar) && topInset <= display.safeAreaInsets.top + 1) ||
                 !NSMenu.menuBarVisible())
         } ?? false
-        fullscreenPresentation = fullscreen
-        statusLyrics.forceWhite = fullscreen
-        spectrum.forceWhite = fullscreen
-        var level: NSWindow.Level = fullscreen ? .popUpMenu : .statusBar
+        systemFullscreen = fullscreen
+        hiddenMenuByGeometry = false
+        let displayID = screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+        if !fullscreen, let screen, let id = displayID {
+            hiddenMenuByGeometry = Self.hasFullscreenWindow(
+                windows, display: CGDisplayBounds(id.uint32Value), topInset: screen.safeAreaInsets.top)
+            if !hiddenMenuByGeometry {
+                systemFullscreen = Self.hasFullscreenToolbar(windows, display: CGDisplayBounds(id.uint32Value),
+                                                            topInset: screen.safeAreaInsets.top)
+            }
+        }
+        if displayID != presentationDisplay {
+            presentationDisplay = displayID
+            presentation = SpacePresentation()
+        }
+        menuScreen = screen
+        updateMenuMonitor()
+        updateViewport()
+        let level = Self.panelLevel(for: viewport)
         notchNookWindowNumber = nil
         let notch = screen.flatMap { notchNookWindow(on: $0, windows: windows) }
         notchHitWindow = notch?.number
@@ -322,8 +340,9 @@ final class MenuBarAudioVisualizer: NSObject {
                 lowerWindows.insert(number)
             }
         }
-        if let notch, notch.level <= level.rawValue {
-            level = NSWindow.Level(rawValue: notch.level)
+        // Never lower fullscreen panels behind the menu when NotchNook
+        // remains at status-bar level. Its expanded state hides both separately.
+        if let notch, notch.level == level.rawValue {
             notchNookWindowNumber = notch.number
         }
         let levelChanged = lyricPanel.level != level
@@ -344,20 +363,79 @@ final class MenuBarAudioVisualizer: NSObject {
                 }
             }
         }
-        menuScreen = screen
-        updateMenuMonitor()
-        updateViewport()
         checkNotchNookExpansion()
         placePlaybackPanels(checkSpace: true)
     }
 
+    // At launch the front app can report desktop presentation options even
+    // in a fullscreen Space. Use on-screen bounds until the clock scan arrives.
+    static func hasFullscreenWindow(_ windows: [NSDictionary], display: CGRect, topInset: CGFloat) -> Bool {
+        var content = display
+        content.origin.y += topInset
+        content.size.height -= topInset
+        var found = false
+        for window in windows {
+            guard let layer = window[kCGWindowLayer as String] as? Int,
+                  layer == CGWindowLevelForKey(.normalWindow) || layer == CGWindowLevelForKey(.mainMenuWindow),
+                  let bounds = window[kCGWindowBounds as String] as? NSDictionary,
+                  let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary) else { continue }
+            if layer == CGWindowLevelForKey(.mainMenuWindow) {
+                if frame.minY == display.minY && frame.minX == display.minX &&
+                    frame.width == display.width { return false }
+            } else if frame == display || frame == content {
+                found = true
+            }
+        }
+        return found
+    }
+
+    // Some fullscreen apps reserve the camera strip plus a one-point divider.
+    // A separate retractable toolbar overlaps the content at its top edge.
+    // Require the same owner and origin so a maximized window alone cannot match.
+    static func hasFullscreenToolbar(_ windows: [NSDictionary], display: CGRect, topInset: CGFloat) -> Bool {
+        var content = Set<Int>()
+        var toolbar = Set<Int>()
+        for window in windows {
+            guard window[kCGWindowLayer as String] as? Int == 0,
+                  let owner = window[kCGWindowOwnerPID as String] as? Int,
+                  let bounds = window[kCGWindowBounds as String] as? NSDictionary,
+                  let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary),
+                  frame.minX == display.minX, frame.width == display.width,
+                  frame.minY == display.minY + topInset + 1 else { continue }
+            if frame.maxY == display.maxY { content.insert(owner) }
+            if (20...100).contains(frame.height) { toolbar.insert(owner) }
+        }
+        return !content.isDisjoint(with: toolbar)
+    }
+
+    static func panelLevel(for viewport: LyricViewport) -> NSWindow.Level {
+        viewport == .desktop ? .statusBar : .popUpMenu
+    }
+
     private func updateViewport() {
-        guard let area = menuScreen?.auxiliaryTopRightArea else { viewport = .desktop; return }
-        let end = menuMonitor.space?.right.upperBound
-        viewport = .resolve(fullscreen: fullscreenPresentation, clockVisible: menuMonitor.clockVisible,
-                            scanEnd: end, scanWidth: Int(floor(area.midX) - area.minX),
-                            systemMenuVisible: fullscreenPresentation && end == nil && NSMenu.menuBarVisible())
-        lyrics.forceWhite = viewport != .desktop
+        let previous = viewport
+        if let area = menuScreen?.auxiliaryTopRightArea {
+            let end = menuMonitor.space?.right.upperBound
+            var clock = menuMonitor.clock
+            if clock.visible == nil && hiddenMenuByGeometry { clock.visible = false }
+            viewport = presentation.resolve(fullscreen: systemFullscreen, clock: clock,
+                                scanEnd: end, scanWidth: Int(floor(area.midX) - area.minX),
+                                systemMenuVisible: systemFullscreen && end == nil && NSMenu.menuBarVisible())
+        } else {
+            viewport = .desktop
+        }
+        if previous != viewport {
+            logger.notice("Menu mode \(String(describing: self.viewport), privacy: .public)")
+        }
+        Self.applyColors(viewport, lyrics: lyrics, statusLyrics: statusLyrics, spectrum: spectrum)
+    }
+
+    static func applyColors(_ viewport: LyricViewport, lyrics: LyricsView,
+                            statusLyrics: LyricsView, spectrum: SpectrumView) {
+        let white = viewport != .desktop
+        lyrics.forceWhite = white
+        statusLyrics.forceWhite = white
+        spectrum.forceWhite = white
     }
 
     private func sampleEdges(at now: CFTimeInterval, force: Bool = false) {
@@ -564,6 +642,7 @@ final class MenuBarAudioVisualizer: NSObject {
     }
 
     @objc private func activeSpaceChanged() {
+        presentation = SpacePresentation()
         // Both panels already join every Space. Reordering them here would briefly
         // route the current lyric through the fallback status item.
         guard showingPlayback else { return }
@@ -632,7 +711,7 @@ final class MenuBarAudioVisualizer: NSObject {
     private func placeLyrics(checkSpace: Bool = false) {
         guard !desktopTransition.active else { return }
         lyrics.fitsEntireLine = viewport == .menuHidden
-        lyrics.alignVisibleEdge = fullscreenPresentation || displayedSpace?.hasCover == true || displayedSpace?.right.lowerBound == 0
+        lyrics.alignVisibleEdge = viewport != .desktop || displayedSpace?.hasCover == true || displayedSpace?.right.lowerBound == 0
         let frame = menuScreen?.auxiliaryTopRightArea.flatMap {
             lyricFrame(in: $0, width: preferredWidth)
         }
@@ -712,7 +791,7 @@ final class MenuBarAudioVisualizer: NSObject {
     private func lyricFrame(in menuArea: CGRect, width requested: CGFloat) -> CGRect? {
         let gap: CGFloat
         if trackingNook, menuMonitor.space != nil, let space = displayedSpace {
-            let placement = space.lyricPlacement(at: lyricAnchor.position, viewport: fullscreenPresentation ? .menuVisible : .desktop)
+            let placement = space.lyricPlacement(at: lyricAnchor.position, viewport: viewport)
             lyrics.leadingClip = placement.clip
             gap = max(placement.origin, foldedHover.offset) - Self.inwardOffset
         } else {

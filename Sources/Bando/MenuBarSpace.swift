@@ -189,6 +189,19 @@ struct LyricAnchor {
     }
 }
 
+// A revealed menu can look identical to a desktop scan. Retain the hidden
+// menu observation for this Space, independently of the current clock pixels.
+struct SpacePresentation {
+    private var observedHiddenMenu = false
+
+    mutating func resolve(fullscreen: Bool, clock: LyricViewport.ClockSample, scanEnd: Int?,
+                          scanWidth: Int, systemMenuVisible: Bool) -> LyricViewport {
+        if clock.visible == false { observedHiddenMenu = true }
+        return .resolve(fullscreen: fullscreen || observedHiddenMenu, clock: clock,
+                        scanEnd: scanEnd, scanWidth: scanWidth, systemMenuVisible: systemMenuVisible)
+    }
+}
+
 // Only the outer end of a fullscreen line depends on menu visibility.
 enum LyricViewport {
     case desktop, menuVisible, menuHidden
@@ -196,21 +209,27 @@ enum LyricViewport {
     // A fullscreen Space can report ordinary presentation options while
     // the camera strip remains reserved. The clock is independent of the
     // NotchNook artwork and of our own (excluded) status item.
-    static func resolve(fullscreen: Bool, clockVisible: Bool?, scanEnd: Int?,
+    static func resolve(fullscreen: Bool, clock: ClockSample, scanEnd: Int?,
                         scanWidth: Int, systemMenuVisible: Bool) -> Self {
-        if clockVisible == false { return .menuHidden }
-        guard fullscreen else { return .desktop }
-        if clockVisible == true { return .menuVisible }
+        if clock.visible == false { return .menuHidden }
+        guard fullscreen || clock.blackBackground else { return .desktop }
+        if clock.visible == true { return .menuVisible }
         return Self.fullscreen(scanEnd: scanEnd, scanWidth: scanWidth, systemMenuVisible: systemMenuVisible)
     }
 
-    static func clockVisible(pixels: UnsafePointer<UInt8>, width: Int, height: Int,
-                             stride: Int, firstRow: Int = 0) -> Bool? {
-        guard height >= 12, width >= 4 * height, stride >= width * 4 else { return nil }
-        // Skip the privacy dot and rounded corner. Only a black, empty
-        // strip is positive evidence of the hidden fullscreen menu.
+    struct ClockSample: Equatable {
+        var visible: Bool?
+        var blackBackground = false
+    }
+
+    static func sampleClock(pixels: UnsafePointer<UInt8>, width: Int, height: Int,
+                            stride: Int, firstRow: Int = 0) -> ClockSample {
+        guard height >= 12, width >= 4 * height, stride >= width * 4 else { return ClockSample() }
+        // Skip the privacy dot and corner. White clock glyphs on a black strip
+        // indicate a revealed menu even when AppKit reports desktop options.
         let columns = (width - 4 * height)..<(width - height)
-        var black = true
+        var contrast = false
+        var darkPixels = 0
         for y in [height * 2 / 5, height / 2, height * 3 / 5] {
             var low = 255, high = 0
             for x in columns {
@@ -218,11 +237,13 @@ enum LyricViewport {
                 let value = Int(max(pixels[i], pixels[i + 1], pixels[i + 2]))
                 low = min(low, value)
                 high = max(high, value)
-                if high - low >= 48 { return true }
+                if value <= 12 { darkPixels += 1 }
             }
-            if high > 12 { black = false }
+            if high - low >= 48 { contrast = true }
         }
-        return black ? false : nil
+        let total = columns.count * 3
+        if contrast { return ClockSample(visible: true, blackBackground: darkPixels > total / 2) }
+        return darkPixels == total ? ClockSample(visible: false, blackBackground: true) : ClockSample()
     }
 
     static func fullscreen(scanEnd: Int?, scanWidth: Int, systemMenuVisible: Bool) -> Self {
@@ -612,7 +633,7 @@ final class MenuBarMonitor: NSObject, SCStreamDelegate {
     private var setup: Task<Void, Never>?
     private let queue = DispatchQueue(label: "local.bando.menu.space", qos: .utility)
     private(set) var space: MenuBarSpace?
-    private(set) var clockVisible: Bool?
+    private(set) var clock = LyricViewport.ClockSample()
 
     var onUserStop: (() -> Void)?
 
@@ -630,7 +651,7 @@ final class MenuBarMonitor: NSObject, SCStreamDelegate {
         stream = nil
         output = nil
         space = nil
-        clockVisible = nil
+        clock = LyricViewport.ClockSample()
         region = target
         guard let target else { return }
         retryAfter = CACurrentMediaTime() + 3
@@ -656,14 +677,14 @@ final class MenuBarMonitor: NSObject, SCStreamDelegate {
                 config.showsCursor = false
                 config.capturesAudio = false
                 let stream = SCStream(filter: filter, configuration: config, delegate: self)
-                let output = StripOutput(region: target) { [weak self] stream, space, clockVisible in
+                let output = StripOutput(region: target) { [weak self] stream, space, clock in
                     guard let self, self.stream === stream else { return }
                     if self.space == nil {
                         self.logger.notice("Menu bar detection active (max \(Self.scanRate, privacy: .public) Hz)")
                     }
                     self.firstFrameDeadline = nil
                     self.space = space
-                    self.clockVisible = clockVisible
+                    self.clock = clock
                 }
                 try stream.addStreamOutput(output, type: .screen, sampleHandlerQueue: self.queue)
                 self.output = output
@@ -686,7 +707,7 @@ final class MenuBarMonitor: NSObject, SCStreamDelegate {
             self.stream = nil
             self.firstFrameDeadline = nil
             self.space = nil
-            self.clockVisible = nil
+            self.clock = LyricViewport.ClockSample()
             if (error as NSError).code == SCStreamError.Code.userStopped.rawValue {
                 self.onUserStop?()
             }
@@ -696,12 +717,12 @@ final class MenuBarMonitor: NSObject, SCStreamDelegate {
 
 private final class StripOutput: NSObject, SCStreamOutput {
     let region: MenuBarMonitor.Region
-    let deliver: (SCStream, MenuBarSpace, Bool?) -> Void
+    let deliver: (SCStream, MenuBarSpace, LyricViewport.ClockSample) -> Void
     // Accessed only on the stream's serial output queue.
     private var lastDelivered: MenuBarSpace?
-    private var lastClockVisible: Bool?
+    private var lastClock: LyricViewport.ClockSample?
 
-    init(region: MenuBarMonitor.Region, deliver: @escaping (SCStream, MenuBarSpace, Bool?) -> Void) {
+    init(region: MenuBarMonitor.Region, deliver: @escaping (SCStream, MenuBarSpace, LyricViewport.ClockSample) -> Void) {
         self.region = region
         self.deliver = deliver
     }
@@ -721,7 +742,7 @@ private final class StripOutput: NSObject, SCStreamOutput {
         let stride = CVPixelBufferGetBytesPerRow(buffer)
         guard height > 0, height == Int(region.rect.height), stride >= width * 4, width == Int(region.rect.width),
               width >= region.scanWidth, region.scanWidth >= region.leftWidth + region.rightWidth else { return }
-        let clock = LyricViewport.clockVisible(pixels: base.assumingMemoryBound(to: UInt8.self),
+        let clock = LyricViewport.sampleClock(pixels: base.assumingMemoryBound(to: UInt8.self),
                                               width: width, height: region.menuHeight, stride: stride,
                                               firstRow: region.firstRow)
         let space = MenuBarSpace.measure(pixels: base.assumingMemoryBound(to: UInt8.self),
@@ -729,11 +750,11 @@ private final class StripOutput: NSObject, SCStreamOutput {
                                          leftWidth: region.leftWidth, rightWidth: region.rightWidth,
                                          firstRow: region.firstRow)
         // A slow hover can advance only one point per frame on both sides.
-        if clock == lastClockVisible, let lastDelivered, lastDelivered.left.lowerBound == space.left.lowerBound,
+        if clock == lastClock, let lastDelivered, lastDelivered.left.lowerBound == space.left.lowerBound,
            lastDelivered.right.lowerBound == space.right.lowerBound,
            lastDelivered.isClose(to: space) { return }
         lastDelivered = space
-        lastClockVisible = clock
+        lastClock = clock
         DispatchQueue.main.async { [deliver] in deliver(stream, space, clock) }
     }
 }

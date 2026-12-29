@@ -53,9 +53,33 @@ struct PanelTests {
         var widths = [CGFloat]()
         var firstInk = [Int]()
         var lastInk = [Int]()
+        var presentation = SpacePresentation()
+        let wavePanel = MenuBarAudioVisualizer.makePanel(title: "Test waveform")
+        wavePanel.alphaValue = 0
+        wavePanel.isReleasedWhenClosed = false
+        defer { wavePanel.close() }
+        let wave = SpectrumView(frame: CGRect(x: 0, y: 0, width: 100, height: 24))
+        wave.wantsLayer = true
+        wavePanel.contentView = wave
+        wavePanel.setFrame(CGRect(x: 650, y: area.minY, width: 100, height: 24), display: true)
+        wavePanel.orderFrontRegardless()
+        wavePanel.appearance = NSAppearance(named: .aqua)
+        panel.appearance = NSAppearance(named: .aqua)
+        let status = LyricsView()
         for clock in [false, true, false] {
-            let viewport = LyricViewport.resolve(fullscreen: false, clockVisible: clock,
+            // Even a bright-looking scan with no AppKit fullscreen flag must
+            // leave both panels white and above the level-25 system menu.
+            let viewport = presentation.resolve(fullscreen: false, clock: .init(visible: clock, blackBackground: !clock),
                 scanEnd: 314, scanWidth: 395, systemMenuVisible: true)
+            precondition(viewport == (clock ? .menuVisible : .menuHidden))
+            MenuBarAudioVisualizer.applyColors(viewport, lyrics: lyrics, statusLyrics: status, spectrum: wave)
+            for testPanel in [panel, wavePanel] {
+                testPanel.level = MenuBarAudioVisualizer.panelLevel(for: viewport)
+                precondition(testPanel.level.rawValue > NSWindow.Level.statusBar.rawValue)
+            }
+            wave.updateLayer()
+            precondition(wave.layer!.sublayers!.count == AudioSpectrumAnalyzer.barCount)
+            precondition(wave.layer!.sublayers!.allSatisfy { $0.backgroundColor == CGColor.white })
             lyrics.fitsEntireLine = viewport == .menuHidden
             let width = viewport.width(in: area, from: start, requested: LyricsView.width(for: text),
                                                 iconStart: start + 210, detectedEnd: start + 185)
@@ -68,10 +92,27 @@ struct PanelTests {
                 (0..<bitmap.pixelsHigh).contains { y in (bitmap.colorAt(x: x, y: y)?.alphaComponent ?? 0) > 0.2 }
             }
             precondition(!columns.isEmpty && columns.first! > 0 && columns.last! < bitmap.pixelsWide - 1)
+            let whiteInk = (0..<bitmap.pixelsHigh).contains { y in
+                guard let pixel = bitmap.colorAt(x: columns.first!, y: y) else { return false }
+                return pixel.alphaComponent > 0.2 && pixel.redComponent > 0.95
+            }
+            precondition(whiteInk)
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.08))
+            let windows = CGWindowListCopyWindowInfo(.optionAll, kCGNullWindowID) as! [NSDictionary]
+            for testPanel in [panel, wavePanel] {
+                let record = windows.first { $0[kCGWindowNumber as String] as? Int == testPanel.windowNumber }
+                precondition(record?[kCGWindowLayer as String] as? Int == NSWindow.Level.popUpMenu.rawValue, "actual \(String(describing: record?[kCGWindowLayer as String]))")
+            }
+            print("Verified", viewport, "WindowServer levels", panel.level.rawValue, wavePanel.level.rawValue, "white lyrics and waveform")
             widths.append(width)
             firstInk.append(columns.first!)
             lastInk.append(columns.last!)
         }
+        presentation = SpacePresentation()
+        let desktop = presentation.resolve(fullscreen: false, clock: .init(visible: true),
+            scanEnd: 314, scanWidth: 395, systemMenuVisible: true)
+        precondition(desktop == .desktop && MenuBarAudioVisualizer.panelLevel(for: desktop) == .statusBar)
+        panel.level = .statusBar
         precondition(widths[0] > widths[1] && widths[0] == widths[2])
         precondition(start + widths[0] == area.maxX)
         // A compressed first glyph can start a pixel earlier.
@@ -241,6 +282,47 @@ struct PanelTests {
         let spectrum = SpectrumView(frame: CGRect(x: 0, y: 0, width: 100, height: 24))
         spectrum.wantsLayer = true
         panel.contentView = spectrum
+        panel.appearance = NSAppearance(named: .aqua)
+        let fallback = LyricsView()
+        // Launch before the first scan, receive a hidden clock, then leave fullscreen.
+        for (system, clock, black, white) in [(false, nil as Bool?, false, false),
+            (false, false, true, true), (false, true, true, true), (false, false, true, true),
+            (true, true, false, true), (false, true, false, false)] {
+            let mode = LyricViewport.resolve(fullscreen: system, clock: .init(visible: clock, blackBackground: black),
+                scanEnd: nil, scanWidth: 395, systemMenuVisible: true)
+            MenuBarAudioVisualizer.applyColors(mode, lyrics: lyrics, statusLyrics: fallback, spectrum: spectrum)
+            spectrum.updateLayer()
+            precondition(lyrics.forceWhite == white && fallback.forceWhite == white)
+            precondition(spectrum.layer!.sublayers!.allSatisfy {
+                $0.backgroundColor == (white ? CGColor.white : CGColor.black)
+            })
+        }
+
+        let display = CGRect(x: -1800, y: 100, width: 1800, height: 1169)
+        func window(_ rect: CGRect, _ level: CGWindowLevelKey = .normalWindow) -> NSDictionary {
+            [kCGWindowLayer as String: CGWindowLevelForKey(level),
+             kCGWindowBounds as String: rect.dictionaryRepresentation]
+        }
+        func hidden(_ windows: [NSDictionary]) -> Bool {
+            MenuBarAudioVisualizer.hasFullscreenWindow(windows, display: display, topInset: 38)
+        }
+        func layer(_ height: CGFloat, owner: Int = 123) -> NSDictionary {
+            [kCGWindowOwnerPID as String: owner, kCGWindowLayer as String: 0,
+             kCGWindowBounds as String: CGRect(x: -1800, y: 139, width: 1800, height: height).dictionaryRepresentation]
+        }
+        func toolbar(_ windows: [NSDictionary]) -> Bool {
+            MenuBarAudioVisualizer.hasFullscreenToolbar(windows, display: display, topInset: 38)
+        }
+        precondition(toolbar([layer(32), layer(1130)]))
+        precondition(!toolbar([layer(1130)]) && !toolbar([layer(32, owner: 456), layer(1130)]))
+        precondition(!toolbar([layer(32), layer(900)]))
+        let belowNotch = window(CGRect(x: -1800, y: 138, width: 1800, height: 1131))
+        let menu = window(CGRect(x: -1800, y: 100, width: 1800, height: 39), .mainMenuWindow)
+        precondition(hidden([window(display)]) && hidden([belowNotch]))
+        precondition(!hidden([belowNotch, menu]) && !hidden([menu, belowNotch]))
+        precondition(!hidden([window(display.offsetBy(dx: 1800, dy: 0))]))
+        precondition(!hidden([window(display, .statusWindow)]))
+        precondition(!hidden([window(CGRect(x: -1800, y: 139, width: 1800, height: 1130))]))
         for compact in [false, true, false] {
             spectrum.compact = compact
             spectrum.forceWhite = true

@@ -38,8 +38,8 @@ struct MenuBarSpaceTests {
             let result = MenuBarSpace.measure(pixels: cropped, width: width, height: height,
                 stride: stride, leftWidth: left, rightWidth: right, firstRow: first)
             precondition(original == result)
-            let clock = LyricViewport.clockVisible(pixels: pixels, width: width, height: height, stride: stride)
-            precondition(clock == LyricViewport.clockVisible(pixels: cropped, width: width,
+            let clock = LyricViewport.sampleClock(pixels: pixels, width: width, height: height, stride: stride)
+            precondition(clock == LyricViewport.sampleClock(pixels: cropped, width: width,
                 height: height, stride: stride, firstRow: first))
             if height == 38 { precondition(first == 6 && region.rect.height == 25) }
             return result
@@ -95,8 +95,8 @@ struct MenuBarSpaceTests {
         let fullWidth = width + right
         let rowBytes = fullWidth * 4 + 24
         var strip = [UInt8](repeating: 0, count: rowBytes * height)
-        func clock() -> Bool? {
-            LyricViewport.clockVisible(pixels: strip, width: fullWidth, height: height, stride: rowBytes)
+        func clock() -> LyricViewport.ClockSample {
+            LyricViewport.sampleClock(pixels: strip, width: fullWidth, height: height, stride: rowBytes)
         }
         for icon in [false, true, false] {
             for y in 10..<26 {
@@ -104,19 +104,23 @@ struct MenuBarSpaceTests {
                 strip[y * rowBytes + (fullWidth - 72) * 4] = icon ? 255 : 0
             }
             _ = checkCrop(strip, width: fullWidth, height: height, stride: rowBytes, left: left, right: right)
-            precondition(clock() == icon)
+            precondition(clock().visible == icon)
             for presentation in [false, true] {
-                let mode = LyricViewport.resolve(fullscreen: presentation, clockVisible: clock(),
+                let mode = LyricViewport.resolve(fullscreen: presentation, clock: clock(),
                     scanEnd: 314, scanWidth: 395, systemMenuVisible: true)
-                precondition(mode == (icon ? (presentation ? .menuVisible : .desktop) : .menuHidden))
+                precondition(mode == (icon ? .menuVisible : .menuHidden))
                 let length = mode.width(in: area, from: 1104, requested: 900, iconStart: 1402, detectedEnd: 1324)
                 precondition(1104 + length == (icon ? 1324 : 1800))
             }
         }
         strip = [UInt8](repeating: 145, count: rowBytes * height)
-        precondition(clock() == nil)
-        precondition(LyricViewport.resolve(fullscreen: false, clockVisible: nil,
+        precondition(clock().visible == nil)
+        precondition(LyricViewport.resolve(fullscreen: false, clock: clock(),
             scanEnd: nil, scanWidth: 395, systemMenuVisible: true) == .desktop)
+        for y in 10..<26 { strip[y * rowBytes + (fullWidth - 72) * 4] = 255 }
+        precondition(clock().visible == true && !clock().blackBackground)
+        precondition(LyricViewport.resolve(fullscreen: false, clock: clock(),
+            scanEnd: 314, scanWidth: 395, systemMenuVisible: true) == .desktop)
         func limit(_ icon: CGFloat?, _ detected: CGFloat?) -> CGFloat {
             MenuBarSpace.lyricLimit(in: area, iconStart: icon, detectedEnd: detected)
         }
